@@ -18,9 +18,11 @@ import collections
 import csv
 import datetime as dt
 import gzip
+import http.client
 import io
 import json
 import re
+import socket
 import ssl
 import sys
 import time
@@ -82,8 +84,102 @@ def _ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+def _is_ipv6_unreachable(exc: BaseException) -> bool:
+    """判斷是否為無 IPv6 路由環境（如 GitHub Actions runner）連到 AAAA 造成的網路不可達錯誤。"""
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        errno_val = getattr(cur, 'errno', None)
+        if errno_val in (101, 10051):  # Linux ENETUNREACH=101, Windows WSAENETUNREACH=10051
+            return True
+        msg = str(cur).lower()
+        if 'network is unreachable' in msg or 'errno 101' in msg:
+            return True
+        cur = getattr(cur, 'reason', None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _fetch_bytes_ipv4(
+    url: str,
+    *,
+    headers: dict[str, str],
+    data: bytes | None,
+    timeout: int,
+    ctx: ssl.SSLContext,
+    max_redirects: int = 5,
+) -> bytes:
+    """強制透過 IPv4（AF_INET）建立 HTTP/HTTPS 連線，並保留完整 TLS SNI 與主機憑證驗證。"""
+    cur_url = url
+    method = 'POST' if data is not None else 'GET'
+    payload = data
+    for _ in range(max_redirects + 1):
+        parsed = urllib.parse.urlsplit(cur_url)
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f'無效網址：{cur_url}')
+        scheme = parsed.scheme.lower()
+        port = parsed.port or (443 if scheme == 'https' else 80)
+        path = parsed.path or '/'
+        if parsed.query:
+            path = f'{path}?{parsed.query}'
+
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f'查無 IPv4 位址：{host}')
+
+        last_sock_err: Exception | None = None
+        raw_sock: socket.socket | None = None
+        for af, socktype, proto, _, sa in infos:
+            s = socket.socket(af, socktype, proto)
+            s.settimeout(timeout)
+            try:
+                s.connect(sa)
+                raw_sock = s
+                break
+            except Exception as err:
+                last_sock_err = err
+                s.close()
+        if raw_sock is None:
+            raise last_sock_err or OSError(f'IPv4 連線失敗：{host}:{port}')
+
+        conn = (
+            http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+            if scheme == 'https'
+            else http.client.HTTPConnection(host, port, timeout=timeout)
+        )
+        try:
+            if scheme == 'https':
+                conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            else:
+                conn.sock = raw_sock
+            req_headers = dict(headers)
+            req_headers.setdefault('Host', host if parsed.port is None else f'{host}:{port}')
+            conn.request(method, path, body=payload, headers=req_headers)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader('Location')
+                resp.read()
+                if not loc:
+                    raise urllib.error.HTTPError(cur_url, resp.status, 'redirect without Location', resp.headers, None)
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                if resp.status == 303:
+                    method = 'GET'
+                    payload = None
+                continue
+            if resp.status != 200:
+                raise urllib.error.HTTPError(cur_url, resp.status, 'non-200', resp.headers, None)
+            body = resp.read()
+            if not body:
+                raise ValueError('空回應')
+            return body
+        finally:
+            conn.close()
+    raise RuntimeError(f'IPv4 重導次數過多：{url}')
+
+
 def fetch_bytes(url: str, *, data: bytes | None = None, timeout: int = 25, retries: int = 3) -> bytes:
-    """帶重試與指數退避的 HTTP 抓取（支援 GET / POST）。"""
+    """帶重試、指數退避與 IPv4 退路的 HTTP 抓取（支援 GET / POST）。"""
     ctx = _ssl_context()
     headers = {
         'User-Agent': USER_AGENT,
@@ -104,6 +200,11 @@ def fetch_bytes(url: str, *, data: bytes | None = None, timeout: int = 25, retri
                     raise ValueError('空回應')
                 return body
         except Exception as exc:
+            if _is_ipv6_unreachable(exc):
+                try:
+                    return _fetch_bytes_ipv4(url, headers=headers, data=data, timeout=timeout, ctx=ctx)
+                except Exception as v4_exc:
+                    exc = v4_exc
             last_err = exc
             if attempt + 1 < retries:
                 time.sleep(2 * (attempt + 1))
@@ -113,7 +214,7 @@ def fetch_bytes(url: str, *, data: bytes | None = None, timeout: int = 25, retri
 # ------------------------------------------------------------------ 通用解析工具
 
 def clean(value) -> str:
-    return '' if value is None else str(value).strip().replace('\u3000', '').strip()
+    return '' if value is None else str(value).lstrip('\ufeff').strip().replace('\u3000', '').strip()
 
 
 def parse_date(raw) -> str | None:
@@ -501,44 +602,37 @@ def fetch_market_shares_on_date(market: str, trade_date: str, fetcher=fetch_byte
     raise ValueError(f'未知市場：{market}')
 
 
-def fetch_daily_shares(trade_date: str, fetcher=fetch_bytes) -> dict[tuple[str, str], int]:
-    """抓取指定交易日之上市／上櫃外資持股統計表發行股數（DR 為在台發行份數）。"""
+def fetch_daily_shares_with_status(
+    trade_date: str,
+    fetcher=fetch_bytes,
+) -> tuple[dict[tuple[str, str], int], dict[str, str]]:
+    """抓取指定交易日之上市／上櫃外資持股統計表發行股數，並明確回報失敗市場。"""
     shares: dict[tuple[str, str], int] = {}
+    errors: dict[str, str] = {}
     for market in ('TWSE', 'TPEX'):
         try:
             for code, qty in fetch_market_shares_on_date(market, trade_date, fetcher=fetcher).items():
                 shares[(market, code)] = qty
-        except Exception:
-            pass
+        except Exception as exc:
+            errors[market] = str(exc)
+    return shares, errors
+
+
+def fetch_daily_shares(trade_date: str, fetcher=fetch_bytes) -> dict[tuple[str, str], int]:
+    """抓取指定交易日之上市／上櫃外資持股統計表發行股數（DR 為在台發行份數）。"""
+    shares, _ = fetch_daily_shares_with_status(trade_date, fetcher=fetcher)
     return shares
 
 
-# ------------------------------------------------------------------ 3. 集保 1-5（每週）
+# ------------------------------------------------------------------ 3. 集保 1-5（每週，主＋備援）
 
-def fetch_tdcc(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]:
-    """抓取集保 1-5 股權分散表，計算逾千張大戶（第 15 級）與 20 張以下散戶（第 1~5 級）占比。"""
-    raw = fetcher('https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5')
-    reader = csv.reader(io.StringIO(raw.decode('utf-8-sig')))
-    header = [clean(h) for h in next(reader, [])]
-    if header[:5] != ['資料日期', '證券代號', '持股分級', '人數', '股數']:
-        raise ValueError(f'集保 1-5 欄頭不符：{header}')
-
-    tiers: dict[str, dict[int, int | None]] = collections.defaultdict(dict)
-    days = set()
-    for row in reader:
-        if len(row) < 5:
-            continue
-        days.add(clean(row[0]))
-        code = clean(row[1])
-        if is_equity_code(code):
-            tier = int(clean(row[2]))
-            tiers[code][tier] = parse_int(row[4])
-
-    if len(days) != 1 or not tiers:
-        raise ValueError(f'集保 1-5 日期或家數異常（days={sorted(days)}, n={len(tiers)}）')
-    day = parse_date(days.pop())
+def _build_tdcc_ratios(days: set[str], tiers: dict[str, dict[int, int | None]], source_label: str) -> tuple[str, dict[str, list[float | None]]]:
+    days_clean = {d for d in days if d}
+    if len(days_clean) != 1 or not tiers:
+        raise ValueError(f'{source_label} 日期或家數異常（days={sorted(days_clean)}, n={len(tiers)}）')
+    day = parse_date(days_clean.pop())
     if not day:
-        raise ValueError('集保 1-5 日期無法解析')
+        raise ValueError(f'{source_label} 日期無法解析')
 
     out = {}
     for code, t in tiers.items():
@@ -551,7 +645,64 @@ def fetch_tdcc(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]
         large_pct = (ge1000 / total * 100) if ge1000 is not None else None
         retail_pct = (le20 / total * 100) if le20 is not None else None
         out[code] = [large_pct, retail_pct]
+    if not out:
+        raise ValueError(f'{source_label} 沒有有效個股分級資料')
     return day, out
+
+
+def _fetch_tdcc_openapi(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]:
+    """主端點：集保 OpenAPI JSON（openapi.tdcc.com.tw，純 IPv4 Azure 端點）。"""
+    recs = load_json_body(fetcher('https://openapi.tdcc.com.tw/v1/opendata/1-5', timeout=45))
+    if not isinstance(recs, list) or not recs:
+        raise ValueError('集保 OpenAPI 1-5 回傳空資料')
+
+    tiers: dict[str, dict[int, int | None]] = collections.defaultdict(dict)
+    days: set[str] = set()
+    for raw_rec in recs:
+        if not isinstance(raw_rec, dict):
+            continue
+        r = {clean(k): v for k, v in raw_rec.items()}
+        day_raw = clean(r.get('資料日期'))
+        if day_raw:
+            days.add(day_raw)
+        code = clean(r.get('證券代號'))
+        if is_equity_code(code):
+            tier_raw = clean(r.get('持股分級'))
+            if tier_raw.isdigit():
+                tiers[code][int(tier_raw)] = parse_int(r.get('股數'))
+    return _build_tdcc_ratios(days, tiers, '集保 OpenAPI 1-5')
+
+
+def _fetch_tdcc_csv(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]:
+    """備援端點：集保 smart.tdcc.com.tw 1-5 CSV。"""
+    raw = fetcher('https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5')
+    reader = csv.reader(io.StringIO(raw.decode('utf-8-sig')))
+    header = [clean(h) for h in next(reader, [])]
+    if header[:5] != ['資料日期', '證券代號', '持股分級', '人數', '股數']:
+        raise ValueError(f'集保 1-5 欄頭不符：{header}')
+
+    tiers: dict[str, dict[int, int | None]] = collections.defaultdict(dict)
+    days: set[str] = set()
+    for row in reader:
+        if len(row) < 5:
+            continue
+        days.add(clean(row[0]))
+        code = clean(row[1])
+        if is_equity_code(code):
+            tier = int(clean(row[2]))
+            tiers[code][tier] = parse_int(row[4])
+    return _build_tdcc_ratios(days, tiers, '集保 CSV 1-5')
+
+
+def fetch_tdcc(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]:
+    """抓取集保 1-5 股權分散表（主：openapi.tdcc.com.tw JSON，備援：smart.tdcc.com.tw CSV）。"""
+    errors: list[str] = []
+    for label, fn in (('OpenAPI', _fetch_tdcc_openapi), ('CSV', _fetch_tdcc_csv)):
+        try:
+            return fn(fetcher=fetcher)
+        except Exception as exc:
+            errors.append(f'{label}: {exc}')
+    raise RuntimeError('集保 1-5 主／備援皆失敗：' + '；'.join(errors))
 
 
 # ------------------------------------------------------------------ 4. 董監持股與質押（每月）
@@ -771,8 +922,13 @@ def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_b
         try:
             url = f'https://www.twse.com.tw/rwd/zh/{path}?startDate={s_twse}&endDate={e_twse}&response=json'
             body = load_json_body(fetcher(url))
-            if body.get('stat') != 'OK':
-                continue
+            if not isinstance(body, dict) or 'stat' not in body:
+                raise ValueError('回應格式異常')
+            stat = clean(body.get('stat'))
+            if stat != 'OK':
+                if any(k in stat for k in ('沒有符合條件', '無資料', 'No data')):
+                    continue
+                raise ValueError(f'狀態異常：{stat}')
             fields = [clean(f) for f in body.get('fields', [])]
             for row in body.get('data', []):
                 row_map = dict(zip(fields, row))
@@ -803,7 +959,16 @@ def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_b
         try:
             url = f'https://www.tpex.org.tw/www/zh-tw/bulletin/{path}?startDate={s_tpex}&endDate={e_tpex}&response=json'
             body = load_json_body(fetcher(url))
-            tables = body.get('tables') or []
+            if not isinstance(body, dict) or 'stat' not in body:
+                raise ValueError('回應格式異常')
+            stat = clean(body.get('stat'))
+            if stat.lower() != 'ok':
+                if any(k in stat.lower() for k in ('沒有', '無資料', 'no data')):
+                    continue
+                raise ValueError(f'狀態異常：{stat}')
+            tables = body.get('tables')
+            if not isinstance(tables, list):
+                raise ValueError('缺少 tables 欄位')
             if not tables:
                 continue
             fields = [clean(f) for f in tables[0].get('fields', [])]
@@ -841,6 +1006,7 @@ def run_update(
     output_dir: Path | None = None,
     *,
     recompute_only: bool = False,
+    allow_same_date: bool = False,
     fetcher=fetch_bytes,
     today: dt.date | str | None = None,
 ) -> dict:
@@ -903,7 +1069,7 @@ def run_update(
         elif twse_day < prev_trade_date:
             frozen_reasons.append(f'官方回傳舊交易日（{twse_day} < {prev_trade_date}）')
             source_notes['quotes'] = f'官方回傳舊日，維持 {prev_trade_date}'
-        elif twse_day == prev_trade_date and twse_day < today_str:
+        elif twse_day == prev_trade_date and twse_day < today_str and not allow_same_date:
             frozen_reasons.append(f'官方尚未發布新交易日行情（上市與上櫃皆仍回傳 {twse_day}）')
             source_notes['quotes'] = f'官方尚未更新，維持 {prev_trade_date}'
         else:
@@ -947,6 +1113,35 @@ def run_update(
                 source_notes.pop('quotes_twse', None)
                 source_notes.pop('quotes_tpex', None)
 
+    # 若今日行情凍結，仍預存「日期晚於凍結行情日（> prev_trade_date）」的新內部人賣股申報；
+    # screen.py 只計入 <= trade_date 的紀錄，因此凍結當天 100% 不會換股，
+    # 但隔天補齊行情時不會漏掉凍結當天的賣股紅燈！
+    if not quotes_updated:
+        try:
+            _maybe_sleep(fetcher, 0.2)
+            ins_res = fetch_insiders(fetcher=fetcher)
+            changed_ins = False
+            for market, (day, sales) in ins_res.items():
+                if not day or day <= prev_trade_date:
+                    continue
+                raw_dates = set(insiders_doc.setdefault('dates', {}).get(market, []))
+                m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
+                prev_had_day = day in raw_dates
+                prev_day_sales = m_sales.get(day)
+                raw_dates.add(day)
+                if sales:
+                    m_sales[day] = sales
+                else:
+                    m_sales.pop(day, None)
+                if not prev_had_day or prev_day_sales != m_sales.get(day):
+                    changed_ins = True
+                insiders_doc['dates'][market] = sorted(raw_dates)
+            if changed_ins:
+                _write_json(state_dir / 'insiders.json', insiders_doc)
+        except Exception:
+            # 凍結期間預存內部人申報若暫時失敗，維持靜默與原檔不動
+            pass
+
     # 僅在收盤行情完整更新成功時，才同步其餘官方資料來源；
     # 若行情未更新，整份資料快照完整凍結，避免「頁首說沿用舊日，實際名單卻換股」！
     if quotes_updated:
@@ -954,21 +1149,35 @@ def run_update(
         try:
             _maybe_sleep(fetcher, 0.3)
             fresh_companies = fetch_companies(fetcher=fetcher)
-            daily_shares = fetch_daily_shares(active_trade_date, fetcher=fetcher)
+            daily_shares, share_errors = fetch_daily_shares_with_status(active_trade_date, fetcher=fetcher)
             existing = companies_doc.get('companies', {})
             merged_companies = {}
             for sid, info in sorted(fresh_companies.items()):
                 market = info['market']
                 prev_comp = existing.get(sid, {})
                 same_day_shares = daily_shares.get((market, sid))
+                market_shares_failed = market in share_errors
                 # 確認這檔今天有沒有有效收盤（停牌沿用舊收盤日時不覆蓋原對齊股數）
                 has_today_close = active_trade_date in prices_doc['closes'].get(sid, {})
                 if info['is_dr']:
                     shares = same_day_shares if (has_today_close and same_day_shares) else prev_comp.get('shares')
+                    shares_date = active_trade_date if (has_today_close and same_day_shares) else prev_comp.get('shares_date', active_trade_date)
                 elif has_today_close:
-                    shares = same_day_shares if same_day_shares else info['base_shares']
+                    if same_day_shares:
+                        shares = same_day_shares
+                        shares_date = active_trade_date
+                    elif market_shares_failed and prev_comp.get('shares'):
+                        # 當日官方外資持股統計表（發行股數）抓失敗時，絕不悄悄改用 base_shares 導致市值跳動
+                        shares = prev_comp.get('shares')
+                        shares_date = prev_comp.get('shares_date', prev_trade_date)
+                    else:
+                        shares = prev_comp.get('shares') if market_shares_failed else info['base_shares']
+                        if shares is None:
+                            shares = info['base_shares']
+                        shares_date = prev_comp.get('shares_date', prev_trade_date) if market_shares_failed else active_trade_date
                 else:
                     shares = prev_comp.get('shares') or info['base_shares']
+                    shares_date = prev_comp.get('shares_date', active_trade_date)
                 merged_companies[sid] = {
                     'name': info['name'],
                     'market': market,
@@ -977,24 +1186,41 @@ def run_update(
                     'is_finance': info['is_finance'],
                     'listed_date': info['listed_date'],
                     'shares': shares,
-                    'shares_date': active_trade_date if has_today_close else prev_comp.get('shares_date', active_trade_date),
+                    'shares_date': shares_date,
                 }
             companies_doc = {'updated_date': active_trade_date, 'companies': merged_companies}
             _write_json(state_dir / 'companies.json', companies_doc)
-            source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}）'
+            if share_errors:
+                failed_mkts = '、'.join('上市' if m == 'TWSE' else '上櫃' for m in share_errors)
+                err_detail = '；'.join(f'{m}: {e}' for m, e in share_errors.items())
+                source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}），但{failed_mkts}當日發行股數沿用前期（{err_detail}）'
+                partial_failures.append(f'{failed_mkts}當日發行股數（沿用前期，未更動既定股數）')
+            else:
+                source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}）'
         except Exception as exc:
             prev_c_date = companies_doc.get('updated_date') or prev_trade_date
             source_notes['companies'] = f'沿用 {prev_c_date}（本次抓取失敗：{exc}）'
             partial_failures.append(f'公司基本資料與股數（沿用 {prev_c_date}）')
 
-        # 3) 更新集保 1-5 大戶持股（每週公布）
+        # 3) 更新集保 1-5 大戶持股（每週公布；保留近 2 週＋個股最近一期補缺以對齊主儀表板）
         try:
             _maybe_sleep(fetcher, 0.3)
             tdcc_day, tdcc_rows = fetch_tdcc(fetcher=fetcher)
             by_week = tdcc_doc.setdefault('by_week', {})
+            prev_latest = dict(tdcc_doc.get('latest_by_stock') or {})
+            for old_wk in sorted(by_week.keys()):
+                for sid, vals in by_week[old_wk].items():
+                    prev_latest[sid] = [old_wk, vals[0], vals[1]]
             by_week[tdcc_day] = tdcc_rows
+            for sid, vals in tdcc_rows.items():
+                prev_latest[sid] = [tdcc_day, vals[0], vals[1]]
             weeks = sorted(by_week.keys())[-2:]
-            tdcc_doc = {'weeks': weeks, 'by_week': {wk: by_week[wk] for wk in weeks}}
+            kept_by_week = {wk: by_week[wk] for wk in weeks}
+            in_kept = {sid for wk_map in kept_by_week.values() for sid in wk_map}
+            carry_tdcc = {sid: rec for sid, rec in prev_latest.items() if sid not in in_kept}
+            tdcc_doc = {'weeks': weeks, 'by_week': kept_by_week}
+            if carry_tdcc:
+                tdcc_doc['latest_by_stock'] = carry_tdcc
             _write_json(state_dir / 'tdcc.json', tdcc_doc)
             source_notes['tdcc'] = f'已同步至 {weeks[-1]}'
         except Exception as exc:
@@ -1008,9 +1234,20 @@ def run_update(
             dir_ym, dir_rows = fetch_directors(prices_doc['calendars'], active_trade_date, fetcher=fetcher)
             if dir_ym and dir_rows:
                 by_month = director_doc.setdefault('by_month', {})
+                prev_dir_latest = dict(director_doc.get('latest_by_stock') or {})
+                for old_m in sorted(by_month.keys()):
+                    for sid, vals in by_month[old_m].items():
+                        prev_dir_latest[sid] = [old_m, vals[0], vals[1]]
                 by_month[dir_ym] = dir_rows
+                for sid, vals in dir_rows.items():
+                    prev_dir_latest[sid] = [dir_ym, vals[0], vals[1]]
                 months = sorted(by_month.keys())[-2:]
-                director_doc = {'months': months, 'by_month': {m: by_month[m] for m in months}}
+                kept_by_month = {m: by_month[m] for m in months}
+                in_kept_m = {sid for m_map in kept_by_month.values() for sid in m_map}
+                carry_dir = {sid: rec for sid, rec in prev_dir_latest.items() if sid not in in_kept_m}
+                director_doc = {'months': months, 'by_month': kept_by_month}
+                if carry_dir:
+                    director_doc['latest_by_stock'] = carry_dir
                 _write_json(state_dir / 'director.json', director_doc)
                 source_notes['director'] = f'已同步至 {months[-1]}'
         except Exception as exc:
@@ -1018,7 +1255,7 @@ def run_update(
             source_notes['director'] = f'沿用 {last_m}（本次未取得：{exc}）'
             partial_failures.append(f'董監持股與質押（沿用 {last_m}）')
 
-        # 5) 更新內部人申報賣股（每日；嚴格保留近 30 個日曆日內申報）
+        # 5) 更新內部人申報賣股（每日；嚴格保留近 30 個日曆日內申報，含凍結期間預存之申報日）
         try:
             _maybe_sleep(fetcher, 0.3)
             ins_res = fetch_insiders(fetcher=fetcher)
@@ -1029,13 +1266,13 @@ def run_update(
             for market, (day, sales) in ins_res.items():
                 raw_dates = set(insiders_doc.setdefault('dates', {}).get(market, []))
                 m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
-                if day and day <= active_trade_date:
+                if day:
                     raw_dates.add(day)
                     if sales:
                         m_sales[day] = sales
                     else:
                         m_sales.pop(day, None)
-                dates = sorted(d for d in raw_dates if insider_cutoff <= d <= active_trade_date)
+                dates = sorted(d for d in raw_dates if d >= insider_cutoff)
                 insiders_doc['dates'][market] = dates
                 allowed_days = set(dates)
                 insiders_doc['sales'][market] = {d: v for d, v in m_sales.items() if d in allowed_days}
@@ -1129,6 +1366,7 @@ def run_update(
 def main():
     parser = argparse.ArgumentParser(description='輕量網頁版每日收盤後自動更新程式')
     parser.add_argument('--recompute-only', action='store_true', help='不連網，僅依現有輕量狀態檔重算名單')
+    parser.add_argument('--allow-same-date', action='store_true', help='盤中手動補同步用：允許以最近交易日重抓輔助來源')
     parser.add_argument('--state-dir', type=Path, default=None, help='自訂狀態檔目錄（測試用）')
     parser.add_argument('--output-dir', type=Path, default=None, help='自訂輸出目錄（測試用）')
     args = parser.parse_args()
@@ -1138,6 +1376,7 @@ def main():
         state_dir=args.state_dir,
         output_dir=args.output_dir,
         recompute_only=args.recompute_only,
+        allow_same_date=args.allow_same_date,
     )
     meta = payload['meta']
     st = meta['update_status']

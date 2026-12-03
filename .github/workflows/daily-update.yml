@@ -14,6 +14,10 @@ on:
         description: '僅離線重算（不連官方網站）'
         required: false
         default: 'false'
+      allow_same_date:
+        description: '盤中手動補同步（允許以最近交易日重抓輔助資料）'
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -32,22 +36,24 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 設定 Python
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' || contains(github.event.head_commit.message, '[run-update]') || contains(github.event.head_commit.message, '[run-update-same-date]')
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: 抓取官方資料並重算輕量名單
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' || contains(github.event.head_commit.message, '[run-update]') || contains(github.event.head_commit.message, '[run-update-same-date]')
         run: |
           if [ "${{ github.event.inputs.recompute_only }}" = "true" ]; then
             python scripts/update.py --recompute-only
+          elif [ "${{ github.event.inputs.allow_same_date }}" = "true" ] || [ "${{ contains(github.event.head_commit.message, '[run-update-same-date]') }}" = "true" ]; then
+            python scripts/update.py --allow-same-date
           else
             python scripts/update.py
           fi
 
       - name: 若名單或狀態有更新則自動提交至 main
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' || contains(github.event.head_commit.message, '[run-update]') || contains(github.event.head_commit.message, '[run-update-same-date]')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

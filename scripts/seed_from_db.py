@@ -103,10 +103,12 @@ def seed(root: Path = ROOT_DIR, site_dir: Path = SITE_DIR) -> dict:
             separators=(',', ':'),
         )
 
-    # 3) tdcc.json（僅保留最新 2 週）
+    # 3) tdcc.json（保留最新 2 週，若某檔僅存更早一期亦記錄至 latest_by_stock 以對齊主儀表板）
     tdcc_weeks = sorted({d for s in tdcc.values() for d in s})[-2:]
     tdcc_by_week = {wk: {} for wk in tdcc_weeks}
+    tdcc_carry = {}
     for sid, series in sorted(tdcc.items()):
+        in_recent = False
         for wk in tdcc_weeks:
             if wk in series:
                 row = series[wk]
@@ -114,12 +116,22 @@ def seed(root: Path = ROOT_DIR, site_dir: Path = SITE_DIR) -> dict:
                     row.get(sc.TDCC_LARGE_COL),
                     row.get(sc.TDCC_RETAIL_COL),
                 ]
-    _write_json(state_dir / 'tdcc.json', {'weeks': tdcc_weeks, 'by_week': tdcc_by_week})
+                in_recent = True
+        if not in_recent and series:
+            last_wk = max(series)
+            row = series[last_wk]
+            tdcc_carry[sid] = [last_wk, row.get(sc.TDCC_LARGE_COL), row.get(sc.TDCC_RETAIL_COL)]
+    tdcc_payload = {'weeks': tdcc_weeks, 'by_week': tdcc_by_week}
+    if tdcc_carry:
+        tdcc_payload['latest_by_stock'] = tdcc_carry
+    _write_json(state_dir / 'tdcc.json', tdcc_payload)
 
-    # 4) director.json（僅保留最新 2 期）
+    # 4) director.json（保留最新 2 期，若某檔僅存更早一期亦記錄至 latest_by_stock 以對齊主儀表板）
     dir_months = sorted({ym for s in directors.values() for ym in s})[-2:]
     dir_by_month = {ym: {} for ym in dir_months}
+    dir_carry = {}
     for sid, series in sorted(directors.items()):
+        in_recent = False
         for ym in dir_months:
             if ym in series:
                 row = series[ym]
@@ -127,7 +139,15 @@ def seed(root: Path = ROOT_DIR, site_dir: Path = SITE_DIR) -> dict:
                     row.get('director_ratio_pct'),
                     row.get('pledged_ratio_pct'),
                 ]
-    _write_json(state_dir / 'director.json', {'months': dir_months, 'by_month': dir_by_month})
+                in_recent = True
+        if not in_recent and series:
+            last_ym = max(series)
+            row = series[last_ym]
+            dir_carry[sid] = [last_ym, row.get('director_ratio_pct'), row.get('pledged_ratio_pct')]
+    dir_payload = {'months': dir_months, 'by_month': dir_by_month}
+    if dir_carry:
+        dir_payload['latest_by_stock'] = dir_carry
+    _write_json(state_dir / 'director.json', dir_payload)
 
     # 5) insiders.json（僅保留近 30 個日曆日內之涵蓋申報日與市場賣股家數）
     insider_cutoff = (dt.date.fromisoformat(trade_date) - dt.timedelta(days=29)).isoformat()

@@ -127,6 +127,19 @@ def _price_metrics(closes: dict, calendar: list[str], fallback_last, events: lis
     }
 
 
+def _latest_stock_pair(doc: dict, periods: list[str], map_key: str, sid: str):
+    """與主儀表板 app/dashboard_data.py 一致：取該股自身最近一期的籌碼／董監數值對。"""
+    by_period = doc.get(map_key, {})
+    for period in reversed(periods):
+        val = by_period.get(period, {}).get(sid)
+        if val is not None:
+            return val
+    carry = (doc.get('latest_by_stock') or {}).get(sid)
+    if carry and len(carry) >= 3:
+        return carry[1:3]
+    return None
+
+
 def compute_watchlist(state_dir: Path) -> dict:
     """讀取 state_dir 內輕量狀態檔，計算「大戶集中＋低檔盤整（≥300億）」名單。"""
     companies_doc = _load_json(state_dir / 'companies.json', {})
@@ -203,8 +216,8 @@ def compute_watchlist(state_dir: Path) -> dict:
         if mcap_yi is None or mcap_yi < THRESHOLDS['large_cap_min_yi']:
             continue
 
-        # 2) 逾千張大戶持股 ≥ 40%
-        tdcc_cur = tdcc_doc.get('by_week', {}).get(tdcc_latest_week, {}).get(sid) if tdcc_latest_week else None
+        # 2) 逾千張大戶持股 ≥ 40%（與主儀表板一致：新版表缺單一檔時沿用該股最近一期）
+        tdcc_cur = _latest_stock_pair(tdcc_doc, tdcc_weeks, 'by_week', sid)
         large1000 = tdcc_cur[0] if tdcc_cur and tdcc_cur[0] is not None else None
         if large1000 is None or ex(large1000) < THRESHOLDS['large1000_min_pct']:
             continue
@@ -236,8 +249,8 @@ def compute_watchlist(state_dir: Path) -> dict:
         if not comp.get('is_finance') and ff.get('profit_no_cash') is True:
             red_hits.append('帳面賺錢、營業現金流非正')
 
-        # 紅燈 D：董監質押偏高（> 30%）
-        dir_cur = director_doc.get('by_month', {}).get(dir_latest_month, {}).get(sid) if dir_latest_month else None
+        # 紅燈 D：董監質押偏高（> 30%；與主儀表板一致：新版表缺單一檔時沿用該股最近一期）
+        dir_cur = _latest_stock_pair(director_doc, dir_months, 'by_month', sid)
         director_pct = dir_cur[0] if dir_cur and len(dir_cur) > 0 else None
         pledge_pct = dir_cur[1] if dir_cur and len(dir_cur) > 1 else None
         if pledge_pct is not None and ex(pledge_pct) > THRESHOLDS['pledge_red_pct']:

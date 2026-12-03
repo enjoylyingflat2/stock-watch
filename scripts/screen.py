@@ -128,12 +128,12 @@ def _price_metrics(closes: dict, calendar: list[str], fallback_last, events: lis
 
 
 def _latest_stock_pair(doc: dict, periods: list[str], map_key: str, sid: str):
-    """與主儀表板 app/dashboard_data.py 一致：取該股自身最近一期的籌碼／董監數值對。"""
+    """與主儀表板 app/dashboard_data.py 一致：取該股自身最近一期的籌碼／董監數值對（最新期缺值記為 [None, None] 時停在該期，不沿用舊紅燈）。"""
     by_period = doc.get(map_key, {})
     for period in reversed(periods):
-        val = by_period.get(period, {}).get(sid)
-        if val is not None:
-            return val
+        period_map = by_period.get(period, {})
+        if sid in period_map:
+            return period_map[sid]
     carry = (doc.get('latest_by_stock') or {}).get(sid)
     if carry and len(carry) >= 3:
         return carry[1:3]

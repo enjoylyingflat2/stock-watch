@@ -638,6 +638,8 @@ def _build_tdcc_ratios(days: set[str], tiers: dict[str, dict[int, int | None]], 
     for code, t in tiers.items():
         total = t.get(17)
         if not total or total <= 0:
+            # 與主版 parsers.tdcc 一致：最新一期該股缺總股數時記為 [None, None]（資料不足），不回溯沿用前期
+            out[code] = [None, None]
             continue
         ge1000 = t.get(15)
         le20_vals = [t.get(i) for i in range(1, 6)]
@@ -645,7 +647,7 @@ def _build_tdcc_ratios(days: set[str], tiers: dict[str, dict[int, int | None]], 
         large_pct = (ge1000 / total * 100) if ge1000 is not None else None
         retail_pct = (le20 / total * 100) if le20 is not None else None
         out[code] = [large_pct, retail_pct]
-    if not out:
+    if not any(v[0] is not None or v[1] is not None for v in out.values()):
         raise ValueError(f'{source_label} 沒有有效個股分級資料')
     return day, out
 
@@ -733,6 +735,9 @@ def _parse_director_records(recs: list[dict], shares_lookup: dict[str, int | Non
     for code, who in people.items():
         ok = bool(who) and all(len(v) == 1 and None not in next(iter(v)) for v in who.values())
         if not ok:
+            # 與主版 parsers.director_holdings 一致：本期有人缺值或股數衝突時記為 [None, None]（資料不足），
+            # 絕不跳過導致 screen.py 回溯沿用前一期舊紅燈！
+            out[code] = [None, None]
             continue
         held_total = sum(next(iter(v))[0] for v in who.values())
         pledged_total = sum(next(iter(v))[1] for v in who.values())
@@ -1145,36 +1150,68 @@ def run_update(
     # 僅在收盤行情完整更新成功時，才同步其餘官方資料來源；
     # 若行情未更新，整份資料快照完整凍結，避免「頁首說沿用舊日，實際名單卻換股」！
     if quotes_updated:
-        # 2) 更新公司基本資料與當日發行股數
+        # 2) 更新公司基本資料與當日發行股數（若本輪有補洞日且個股於最新日停牌，亦補查該補洞日發行股數以對齊收盤日）
         try:
             _maybe_sleep(fetcher, 0.3)
             fresh_companies = fetch_companies(fetcher=fetcher)
             daily_shares, share_errors = fetch_daily_shares_with_status(active_trade_date, fetcher=fetcher)
+            backfilled_day_set = {d for d, _, _ in backfilled}
+            latest_price_days: dict[str, str | None] = {}
+            needed_backfill_shares: set[tuple[str, str]] = set()
+            for sid, info in fresh_companies.items():
+                valid_days = [
+                    d for d, px in prices_doc['closes'].get(sid, {}).items()
+                    if px is not None and px > 0
+                ]
+                last_day = max(valid_days) if valid_days else None
+                latest_price_days[sid] = last_day
+                if last_day and last_day in backfilled_day_set and last_day != active_trade_date:
+                    needed_backfill_shares.add((info['market'], last_day))
+
+            backfill_shares: dict[tuple[str, str], dict[str, int]] = {}
+            backfill_share_errors: dict[tuple[str, str], str] = {}
+            for mkt, bday in sorted(needed_backfill_shares):
+                try:
+                    _maybe_sleep(fetcher, 0.2)
+                    backfill_shares[(mkt, bday)] = fetch_market_shares_on_date(mkt, bday, fetcher=fetcher)
+                except Exception as exc:
+                    backfill_share_errors[(mkt, bday)] = str(exc)
+
             existing = companies_doc.get('companies', {})
             merged_companies = {}
             for sid, info in sorted(fresh_companies.items()):
                 market = info['market']
                 prev_comp = existing.get(sid, {})
-                same_day_shares = daily_shares.get((market, sid))
-                market_shares_failed = market in share_errors
-                # 確認這檔今天有沒有有效收盤（停牌沿用舊收盤日時不覆蓋原對齊股數）
-                has_today_close = active_trade_date in prices_doc['closes'].get(sid, {})
+                last_day = latest_price_days.get(sid)
+                if last_day == active_trade_date:
+                    ref_day = active_trade_date
+                    ref_shares = daily_shares.get((market, sid))
+                    ref_failed = market in share_errors
+                elif last_day and last_day in backfilled_day_set:
+                    ref_day = last_day
+                    ref_shares = backfill_shares.get((market, last_day), {}).get(sid)
+                    ref_failed = (market, last_day) in backfill_share_errors
+                else:
+                    ref_day = None
+                    ref_shares = None
+                    ref_failed = False
+
                 if info['is_dr']:
-                    shares = same_day_shares if (has_today_close and same_day_shares) else prev_comp.get('shares')
-                    shares_date = active_trade_date if (has_today_close and same_day_shares) else prev_comp.get('shares_date', active_trade_date)
-                elif has_today_close:
-                    if same_day_shares:
-                        shares = same_day_shares
-                        shares_date = active_trade_date
-                    elif market_shares_failed and prev_comp.get('shares'):
-                        # 當日官方外資持股統計表（發行股數）抓失敗時，絕不悄悄改用 base_shares 導致市值跳動
+                    shares = ref_shares if (ref_day and ref_shares) else prev_comp.get('shares')
+                    shares_date = ref_day if (ref_day and ref_shares) else prev_comp.get('shares_date', active_trade_date)
+                elif ref_day:
+                    if ref_shares:
+                        shares = ref_shares
+                        shares_date = ref_day
+                    elif ref_failed and prev_comp.get('shares'):
+                        # 官方外資持股統計表（發行股數）抓失敗時，絕不悄悄改用 base_shares 導致市值跳動
                         shares = prev_comp.get('shares')
                         shares_date = prev_comp.get('shares_date', prev_trade_date)
                     else:
-                        shares = prev_comp.get('shares') if market_shares_failed else info['base_shares']
+                        shares = prev_comp.get('shares') if ref_failed else info['base_shares']
                         if shares is None:
                             shares = info['base_shares']
-                        shares_date = prev_comp.get('shares_date', prev_trade_date) if market_shares_failed else active_trade_date
+                        shares_date = prev_comp.get('shares_date', prev_trade_date) if ref_failed else ref_day
                 else:
                     shares = prev_comp.get('shares') or info['base_shares']
                     shares_date = prev_comp.get('shares_date', active_trade_date)
@@ -1190,11 +1227,20 @@ def run_update(
                 }
             companies_doc = {'updated_date': active_trade_date, 'companies': merged_companies}
             _write_json(state_dir / 'companies.json', companies_doc)
-            if share_errors:
-                failed_mkts = '、'.join('上市' if m == 'TWSE' else '上櫃' for m in share_errors)
-                err_detail = '；'.join(f'{m}: {e}' for m, e in share_errors.items())
-                source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}），但{failed_mkts}當日發行股數沿用前期（{err_detail}）'
-                partial_failures.append(f'{failed_mkts}當日發行股數（沿用前期，未更動既定股數）')
+            all_share_err_labels: list[str] = []
+            all_share_err_details: list[str] = []
+            for m, err in share_errors.items():
+                all_share_err_labels.append('上市當日' if m == 'TWSE' else '上櫃當日')
+                all_share_err_details.append(f'{m}: {err}')
+            for (m, bday), err in sorted(backfill_share_errors.items()):
+                mkt_label = '上市' if m == 'TWSE' else '上櫃'
+                all_share_err_labels.append(f'{mkt_label}補洞日 {bday} ')
+                all_share_err_details.append(f'{m}({bday}): {err}')
+            if all_share_err_labels:
+                failed_mkts = '、'.join(all_share_err_labels)
+                err_detail = '；'.join(all_share_err_details)
+                source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}），但{failed_mkts}發行股數沿用前期（{err_detail}）'
+                partial_failures.append(f'{failed_mkts}發行股數（沿用前期，未更動既定股數）')
             else:
                 source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}）'
         except Exception as exc:

@@ -21,10 +21,11 @@
    ```bash
    python scripts/update.py --recompute-only
    ```
-3. **從主專案 `data/stock.db` 重新匯出輕量種籽資料**（僅在需要重設或每季更新財報紅燈時使用）：
+3. **每季更新財報紅燈（僅更新季報紅燈，保留網站累積的較新日行情與籌碼）**：
    ```bash
-   python scripts/seed_from_db.py
+   python scripts/seed_from_db.py --financials-only
    ```
+   > 若是首次初始化或刻意整包重設，才執行不帶旗標的 `python scripts/seed_from_db.py`（會以本機 `data/stock.db` 覆蓋全部輕量狀態檔）。
 4. **實測連網抓取最新官方資料**（零外部套件，僅用 Python 標準庫）：
    ```bash
    python scripts/update.py

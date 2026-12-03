@@ -176,7 +176,39 @@
     return `<span class="stale-tag">（${esc(s.price_date)} 收盤）</span>`;
   }
 
+  const SORT_COL_META = {
+    stock_id: { label: '代號', asc: '由小到大', desc: '由大到小' },
+    price: { label: '收盤價', asc: '由低到高', desc: '由高到低' },
+    mcap_yi: { label: '總市值', asc: '由小到大', desc: '由大到小' },
+    large1000_pct: { label: '逾千張大戶', asc: '由低到高', desc: '由高到低' },
+    range_120d_pct: { label: '120 日振幅', asc: '由低到高', desc: '由高到低' },
+    rally_120d_pct: { label: '離低點漲幅', asc: '由低到高', desc: '由高到低' },
+    pbr: { label: 'PBR', asc: '由低到高', desc: '由高到低' },
+    yield_pct: { label: '官方殖利率', asc: '由低到高', desc: '由高到低' },
+    pledge_pct: { label: '董監質押', asc: '由低到高', desc: '由高到低' },
+  };
+
+  function syncSortSelect() {
+    const sel = $('#sort-select');
+    if (!sel) return;
+    sel.querySelectorAll('option[data-dynamic="1"]').forEach((opt) => opt.remove());
+    const optVal = `${state.sortKey}:${state.sortDir}`;
+    if ([...sel.options].some((o) => o.value === optVal)) {
+      sel.value = optVal;
+      return;
+    }
+    const meta = SORT_COL_META[state.sortKey] || { label: state.sortKey, asc: '由小到大', desc: '由大到小' };
+    const dirLabel = state.sortDir === 'desc' ? meta.desc : meta.asc;
+    const dyn = document.createElement('option');
+    dyn.value = optVal;
+    dyn.dataset.dynamic = '1';
+    dyn.textContent = `${meta.label}（${dirLabel}）`;
+    sel.appendChild(dyn);
+    sel.value = optVal;
+  }
+
   function renderList() {
+    syncSortSelect();
     const meta = state.data.meta;
     const list = filteredAndSorted();
     const total = (state.data.stocks || []).length;
@@ -289,11 +321,6 @@
         } else {
           state.sortKey = col;
           state.sortDir = ['mcap_yi', 'large1000_pct', 'yield_pct', 'price'].includes(col) ? 'desc' : 'asc';
-        }
-        const optVal = `${state.sortKey}:${state.sortDir}`;
-        const sel = $('#sort-select');
-        if ([...sel.options].some((o) => o.value === optVal)) {
-          sel.value = optVal;
         }
         renderList();
       });

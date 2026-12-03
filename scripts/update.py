@@ -449,47 +449,67 @@ def fetch_companies(fetcher=fetch_bytes) -> dict[str, dict]:
     return out
 
 
-def fetch_daily_shares(trade_date: str, fetcher=fetch_bytes) -> dict[tuple[str, str], int]:
-    """抓取指定交易日之上市／上櫃外資持股統計表發行股數（DR 為在台發行份數）。"""
+def fetch_market_shares_on_date(market: str, trade_date: str, fetcher=fetch_bytes) -> dict[str, int]:
+    """嚴格抓取指定市場與交易日之官方外資持股統計表發行股數（DR 為在台發行份數）。"""
     ymd = trade_date.replace('-', '')
     ymd_slash = trade_date.replace('-', '/')
-    shares: dict[tuple[str, str], int] = {}
+    out: dict[str, int] = {}
 
-    # TWSE MI_QFIIS
-    try:
+    if market == 'TWSE':
         body = load_json_body(fetcher(
             f'https://www.twse.com.tw/rwd/zh/fund/MI_QFIIS?date={ymd}&selectType=ALLBUT0999&response=json'
         ))
-        if body.get('stat') == 'OK' and parse_date(body.get('date')) == trade_date:
-            fields = [clean(f) for f in body.get('fields', [])]
-            ci = fields.index('證券代號')
-            si = fields.index('發行股數')
-            for row in body.get('data', []):
-                code = clean(row[ci])
-                qty = parse_int(row[si])
-                if code and qty and qty > 0:
-                    shares[('TWSE', code)] = qty
-    except Exception:
-        pass
+        if not isinstance(body, dict) or body.get('stat') != 'OK':
+            raise ValueError(f'TWSE MI_QFIIS({trade_date}) 狀態異常：{body.get("stat") if isinstance(body, dict) else "格式錯誤"}')
+        ret_date = parse_date(body.get('date'))
+        if ret_date != trade_date:
+            raise ValueError(f'TWSE MI_QFIIS 要 {trade_date} 卻回傳 {ret_date}')
+        fields = [clean(f) for f in body.get('fields', [])]
+        ci = fields.index('證券代號')
+        si = fields.index('發行股數')
+        for row in body.get('data', []):
+            code = clean(row[ci])
+            qty = parse_int(row[si])
+            if code and qty and qty > 0:
+                out[code] = qty
+        if not out:
+            raise ValueError(f'TWSE MI_QFIIS({trade_date}) 沒有發行股數資料')
+        return out
 
-    # TPEx qfii
-    try:
+    if market == 'TPEX':
         body = load_json_body(fetcher(
             f'https://www.tpex.org.tw/www/zh-tw/insti/qfii?date={ymd_slash}&response=json'
         ))
-        tables = body.get('tables') or []
-        if tables and parse_date(tables[0].get('date')) == trade_date:
-            fields = [clean(f) for f in tables[0].get('fields', [])]
-            ci = fields.index('代號')
-            si = fields.index('發行股數(A)')
-            for row in tables[0].get('data', []):
-                code = clean(row[ci])
-                qty = parse_int(row[si])
-                if code and qty and qty > 0:
-                    shares[('TPEX', code)] = qty
-    except Exception:
-        pass
+        tables = body.get('tables') or [] if isinstance(body, dict) else []
+        if not tables:
+            raise ValueError(f'TPEx qfii({trade_date}) 缺少表格')
+        ret_date = parse_date(tables[0].get('date'))
+        if ret_date != trade_date:
+            raise ValueError(f'TPEx qfii 要 {trade_date} 卻回傳 {ret_date}')
+        fields = [clean(f) for f in tables[0].get('fields', [])]
+        ci = fields.index('代號')
+        si = fields.index('發行股數(A)')
+        for row in tables[0].get('data', []):
+            code = clean(row[ci])
+            qty = parse_int(row[si])
+            if code and qty and qty > 0:
+                out[code] = qty
+        if not out:
+            raise ValueError(f'TPEx qfii({trade_date}) 沒有發行股數資料')
+        return out
 
+    raise ValueError(f'未知市場：{market}')
+
+
+def fetch_daily_shares(trade_date: str, fetcher=fetch_bytes) -> dict[tuple[str, str], int]:
+    """抓取指定交易日之上市／上櫃外資持股統計表發行股數（DR 為在台發行份數）。"""
+    shares: dict[tuple[str, str], int] = {}
+    for market in ('TWSE', 'TPEX'):
+        try:
+            for code, qty in fetch_market_shares_on_date(market, trade_date, fetcher=fetcher).items():
+                shares[(market, code)] = qty
+        except Exception:
+            pass
     return shares
 
 
@@ -572,21 +592,73 @@ def _parse_director_records(recs: list[dict], shares_lookup: dict[str, int | Non
     return ym, out
 
 
-def fetch_directors(shares_lookup: dict[str, int | None], fetcher=fetch_bytes) -> tuple[str | None, dict[str, list[float | None]]]:
-    combined: dict[str, list[float | None]] = {}
-    yms = set()
-    for url in (
-        'https://openapi.twse.com.tw/v1/opendata/t187ap11_L',
-        'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap11_O',
-    ):
+def month_end_trading_day_from_calendar(calendar: list[str], ym: str) -> str | None:
+    """從既有市場交易日曆查出指定月份（YYYYMM）的最後一個交易日。"""
+    if not ym or not re.fullmatch(r'\d{6}', ym):
+        return None
+    prefix = f'{ym[:4]}-{ym[4:]}-'
+    days = [d for d in calendar if d.startswith(prefix)]
+    return max(days) if days else None
+
+
+def _extract_director_ym(recs: list[dict]) -> str | None:
+    if not isinstance(recs, list):
+        raise ValueError('董監申報格式錯誤')
+    yms: set[str] = set()
+    for raw_rec in recs:
+        r = {clean(k): v for k, v in raw_rec.items()}
+        if not clean(r.get('公司代號')):
+            continue
+        ym_raw = clean(r.get('資料年月'))
+        if not re.fullmatch(r'\d{3}(0[1-9]|1[0-2])', ym_raw):
+            continue
+        yms.add(f'{int(ym_raw[:3]) + 1911}{ym_raw[3:]}')
+    if len(yms) != 1:
+        return None
+    return yms.pop()
+
+
+def fetch_directors(
+    calendars: dict[str, list[str]],
+    active_trade_date: str,
+    fetcher=fetch_bytes,
+) -> tuple[str | None, dict[str, list[float | None]]]:
+    """抓取上市櫃董監持股與質押，並依主儀表板口徑取該資料月份月底交易日之官方發行股數作為分母。"""
+    market_urls = (
+        ('TWSE', 'https://openapi.twse.com.tw/v1/opendata/t187ap11_L'),
+        ('TPEX', 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap11_O'),
+    )
+    fetched: list[tuple[str, list[dict], str | None]] = []
+    yms: set[str] = set()
+    for market, url in market_urls:
         recs = load_json_body(fetcher(url))
-        ym, parsed = _parse_director_records(recs, shares_lookup)
+        ym = _extract_director_ym(recs)
+        fetched.append((market, recs, ym))
         if ym:
             yms.add(ym)
-            combined.update(parsed)
-    if len(yms) != 1 or not combined:
+    if len(yms) != 1 or any(ym is None for _, _, ym in fetched):
         raise ValueError(f'董監資料年月異常：{sorted(yms)}')
-    return yms.pop(), combined
+
+    dir_ym = yms.pop()
+    active_ym = active_trade_date[:4] + active_trade_date[5:7]
+    if dir_ym >= active_ym:
+        raise ValueError(f'董監資料年月（{dir_ym}）尚未結束，無法決定月底交易日分母')
+
+    combined: dict[str, list[float | None]] = {}
+    for market, recs, _ in fetched:
+        month_end_day = month_end_trading_day_from_calendar(calendars.get(market, []), dir_ym)
+        if not month_end_day:
+            raise ValueError(f'缺少 {market} {dir_ym} 月底交易日曆，無法取得同月發行股數')
+        _maybe_sleep(fetcher, 0.25)
+        month_shares = fetch_market_shares_on_date(market, month_end_day, fetcher=fetcher)
+        parsed_ym, parsed = _parse_director_records(recs, month_shares)
+        if parsed_ym != dir_ym:
+            raise ValueError(f'{market} 董監資料年月不一致：{parsed_ym} != {dir_ym}')
+        combined.update(parsed)
+
+    if not combined:
+        raise ValueError(f'董監資料（{dir_ym}）為空')
+    return dir_ym, combined
 
 
 # ------------------------------------------------------------------ 5. 內部人申報賣股（每日）
@@ -620,37 +692,59 @@ def fetch_insiders(fetcher=fetch_bytes) -> dict[str, tuple[str | None, dict[str,
 
 # ------------------------------------------------------------------ 6. 官方估值（顯示參考用）
 
-def fetch_valuation(fetcher=fetch_bytes) -> tuple[str | None, dict[str, dict]]:
-    out: dict[str, dict] = {}
-    days = set()
-
+def fetch_valuation(
+    expected_date: str | None = None,
+    fetcher=fetch_bytes,
+) -> tuple[str, dict[str, dict]]:
+    """抓取上市與上櫃官方估值（PBR／本益比／殖利率），嚴格要求兩市場同日且與行情日一致。"""
     twse = load_json_body(fetcher('https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL'))
+    if not isinstance(twse, list) or not twse:
+        raise ValueError('上市官方估值回傳空資料')
+    twse_days: set[str] = set()
+    twse_out: dict[str, dict] = {}
     for r in twse:
         d = parse_date(r.get('Date'))
         if d:
-            days.add(d)
+            twse_days.add(d)
         code = clean(r.get('Code'))
         if code:
-            out[code] = {
+            twse_out[code] = {
                 'pbr': parse_num(r.get('PBratio')),
                 'pe': parse_num(r.get('PEratio')),
                 'yield_pct': parse_num(r.get('DividendYield')),
             }
+    if len(twse_days) != 1 or not twse_out:
+        raise ValueError(f'上市官方估值日期異常：{sorted(twse_days)}')
+    twse_day = twse_days.pop()
 
     tpex = load_json_body(fetcher('https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis'))
+    if not isinstance(tpex, list) or not tpex:
+        raise ValueError('上櫃官方估值回傳空資料')
+    tpex_days: set[str] = set()
+    tpex_out: dict[str, dict] = {}
     for r in tpex:
         d = parse_date(r.get('Date'))
         if d:
-            days.add(d)
+            tpex_days.add(d)
         code = clean(r.get('SecuritiesCompanyCode'))
         if code:
-            out[code] = {
+            tpex_out[code] = {
                 'pbr': parse_num(r.get('PriceBookRatio')),
                 'pe': parse_num(r.get('PriceEarningRatio')),
                 'yield_pct': parse_num(r.get('YieldRatio')),
             }
-    latest_day = max(days) if days else None
-    return latest_day, out
+    if len(tpex_days) != 1 or not tpex_out:
+        raise ValueError(f'上櫃官方估值日期異常：{sorted(tpex_days)}')
+    tpex_day = tpex_days.pop()
+
+    if twse_day != tpex_day:
+        raise ValueError(f'上市（{twse_day}）與上櫃（{tpex_day}）官方估值日期不一致，暫不混用')
+    if expected_date and twse_day != expected_date:
+        raise ValueError(f'官方估值日（{twse_day}）尚未同步至行情日（{expected_date}）')
+
+    out = dict(twse_out)
+    out.update(tpex_out)
+    return twse_day, out
 
 
 # ------------------------------------------------------------------ 7. 公司行動（減資／面額變更／大額除權）
@@ -748,11 +842,17 @@ def run_update(
     *,
     recompute_only: bool = False,
     fetcher=fetch_bytes,
+    today: dt.date | str | None = None,
 ) -> dict:
     """執行每日更新並重算輸出，回傳最新 watchlist payload。"""
     state_dir = state_dir or (site_dir / 'data' / 'state')
     output_dir = output_dir or site_dir
     attempt_ts = now_tw_iso()
+    today_str = (
+        today.isoformat() if isinstance(today, dt.date)
+        else str(today) if today is not None
+        else now_tw().date().isoformat()
+    )
 
     if recompute_only:
         payload = lite_screen.compute_watchlist(state_dir)
@@ -803,6 +903,9 @@ def run_update(
         elif twse_day < prev_trade_date:
             frozen_reasons.append(f'官方回傳舊交易日（{twse_day} < {prev_trade_date}）')
             source_notes['quotes'] = f'官方回傳舊日，維持 {prev_trade_date}'
+        elif twse_day == prev_trade_date and twse_day < today_str:
+            frozen_reasons.append(f'官方尚未發布新交易日行情（上市與上櫃皆仍回傳 {twse_day}）')
+            source_notes['quotes'] = f'官方尚未更新，維持 {prev_trade_date}'
         else:
             # 若與前次交易日之間存在中間平日，必須先補齊缺漏交易日（並確認國定假日確實休市）
             backfilled: list[tuple[str, dict[str, float], dict[str, float]]] = []
@@ -899,11 +1002,10 @@ def run_update(
             source_notes['tdcc'] = f'沿用 {last_wk}（本次未取得：{exc}）'
             partial_failures.append(f'集保 1-5 大戶資料（沿用 {last_wk}）')
 
-        # 4) 更新董監持股與質押（每月公布）
+        # 4) 更新董監持股與質押（每月公布，採同月月底交易日之官方發行股數作為分母）
         try:
             _maybe_sleep(fetcher, 0.3)
-            shares_lookup = {sid: c.get('shares') for sid, c in companies_doc.get('companies', {}).items()}
-            dir_ym, dir_rows = fetch_directors(shares_lookup, fetcher=fetcher)
+            dir_ym, dir_rows = fetch_directors(prices_doc['calendars'], active_trade_date, fetcher=fetcher)
             if dir_ym and dir_rows:
                 by_month = director_doc.setdefault('by_month', {})
                 by_month[dir_ym] = dir_rows
@@ -916,20 +1018,25 @@ def run_update(
             source_notes['director'] = f'沿用 {last_m}（本次未取得：{exc}）'
             partial_failures.append(f'董監持股與質押（沿用 {last_m}）')
 
-        # 5) 更新內部人申報賣股（每日）
+        # 5) 更新內部人申報賣股（每日；嚴格保留近 30 個日曆日內申報）
         try:
             _maybe_sleep(fetcher, 0.3)
             ins_res = fetch_insiders(fetcher=fetcher)
+            insider_cutoff = (
+                dt.date.fromisoformat(active_trade_date)
+                - dt.timedelta(days=lite_screen.THRESHOLDS['insider_lookback_days'] - 1)
+            ).isoformat()
             for market, (day, sales) in ins_res.items():
-                if not day:
-                    continue
-                dates = sorted(set(insiders_doc.setdefault('dates', {}).get(market, [])) | {day})[-30:]
-                insiders_doc['dates'][market] = dates
+                raw_dates = set(insiders_doc.setdefault('dates', {}).get(market, []))
                 m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
-                if sales:
-                    m_sales[day] = sales
-                else:
-                    m_sales.pop(day, None)
+                if day and day <= active_trade_date:
+                    raw_dates.add(day)
+                    if sales:
+                        m_sales[day] = sales
+                    else:
+                        m_sales.pop(day, None)
+                dates = sorted(d for d in raw_dates if insider_cutoff <= d <= active_trade_date)
+                insiders_doc['dates'][market] = dates
                 allowed_days = set(dates)
                 insiders_doc['sales'][market] = {d: v for d, v in m_sales.items() if d in allowed_days}
             _write_json(state_dir / 'insiders.json', insiders_doc)
@@ -964,12 +1071,12 @@ def run_update(
             source_notes['cap_actions'] = f'沿用舊紀錄（本次未取得：{exc}）'
             partial_failures.append('減資／除權等公司行動（沿用舊紀錄）')
 
-        # 7) 更新官方估值（顯示參考用）
+        # 7) 更新官方估值（顯示參考用，嚴格要求上市櫃同日且與行情日一致）
         try:
             _maybe_sleep(fetcher, 0.3)
-            val_day, val_rows = fetch_valuation(fetcher=fetcher)
+            val_day, val_rows = fetch_valuation(expected_date=active_trade_date, fetcher=fetcher)
             if val_rows:
-                val_doc = {'date': val_day or active_trade_date, 'by_stock': val_rows}
+                val_doc = {'date': val_day, 'by_stock': val_rows}
                 _write_json(state_dir / 'valuation.json', val_doc)
                 source_notes['valuation'] = f'已同步至 {val_doc["date"]}'
             else:

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import gzip
 import json
 import sqlite3
@@ -128,16 +129,24 @@ def seed(root: Path = ROOT_DIR, site_dir: Path = SITE_DIR) -> dict:
                 ]
     _write_json(state_dir / 'director.json', {'months': dir_months, 'by_month': dir_by_month})
 
-    # 5) insiders.json（保留涵蓋申報日與各日市場賣股家數）
+    # 5) insiders.json（僅保留近 30 個日曆日內之涵蓋申報日與市場賣股家數）
+    insider_cutoff = (dt.date.fromisoformat(trade_date) - dt.timedelta(days=29)).isoformat()
+    kept_ins_dates = {
+        m: sorted(d for d in set(insider_dates.get(m, [])) if insider_cutoff <= d <= trade_date)
+        for m in ('TWSE', 'TPEX')
+    }
     sales_out = {'TWSE': {}, 'TPEX': {}}
     for market in ('TWSE', 'TPEX'):
+        allowed_days = set(kept_ins_dates[market])
         for r in sc.insider_market_sales(ins_by_market.get(market, [])):
             day = r['declare_date']
+            if day not in allowed_days:
+                continue
             sid = r['stock_id']
             sales_out[market].setdefault(day, {})
             sales_out[market][day][sid] = sales_out[market][day].get(sid, 0) + 1
     _write_json(state_dir / 'insiders.json', {
-        'dates': {m: sorted(insider_dates.get(m, []))[-30:] for m in ('TWSE', 'TPEX')},
+        'dates': kept_ins_dates,
         'sales': sales_out,
     })
 

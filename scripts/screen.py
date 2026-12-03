@@ -24,6 +24,7 @@ THRESHOLDS = {
     'rally_red_pct': Decimal('50'),         # 近 120 日低點起漲 ≥ 50% 亮紅燈
     'min_valid_days_120d': 60,              # 120 日窗口至少 60 天有效收盤
     'min_valid_days_250d': 120,             # 250 日窗口至少 120 天有效收盤
+    'insider_lookback_days': 30,            # 內部人賣股申報近 30 個日曆日（含行情日）
 }
 
 MARKET_LABELS = {'TWSE': '上市', 'TPEX': '上櫃'}
@@ -153,12 +154,20 @@ def compute_watchlist(state_dir: Path) -> dict:
     dir_months = sorted(director_doc.get('months', []))
     dir_latest_month = dir_months[-1] if dir_months else None
 
-    # 彙整內部人市場賣股申報筆數（依市場涵蓋日）
-    insider_dates = insiders_doc.get('dates', {})
+    # 彙整近 30 個日曆日內（含行情日）的內部人市場賣股申報筆數，超過 30 日之過期申報不計入
+    insider_cutoff = (
+        dt.date.fromisoformat(trade_date) - dt.timedelta(days=THRESHOLDS['insider_lookback_days'] - 1)
+    ).isoformat()
+    insider_dates_raw = insiders_doc.get('dates', {})
     insider_sales_by_market = insiders_doc.get('sales', {})
+    insider_dates: dict[str, list[str]] = {'TWSE': [], 'TPEX': []}
     sale_counts: dict[str, dict[str, int]] = {'TWSE': {}, 'TPEX': {}}
     for market in ('TWSE', 'TPEX'):
-        days = insider_dates.get(market, [])
+        days = sorted(
+            d for d in set(insider_dates_raw.get(market, []))
+            if insider_cutoff <= d <= trade_date
+        )
+        insider_dates[market] = days
         market_sales = insider_sales_by_market.get(market, {})
         counts: dict[str, int] = {}
         for day in days:

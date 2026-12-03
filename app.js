@@ -109,6 +109,11 @@
     const banner = $('#degraded-banner');
     if (up.degraded) {
       banner.hidden = false;
+      const defaultTitle = up.level === 'partial'
+        ? '提醒：今日收盤行情已更新，但部分官方資料暫時沿用前期'
+        : '提醒：今日未取得最新官方行情，目前完整沿用上一交易日名單';
+      const titleEl = $('#degraded-title');
+      if (titleEl) titleEl.textContent = up.title || defaultTitle;
       $('#degraded-message').textContent = up.message || `已保留上一交易日（${meta.data_date}）結果。`;
     } else {
       banner.hidden = true;

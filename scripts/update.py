@@ -190,7 +190,140 @@ def _write_prices(path: Path, obj: dict):
         json.dump(obj, fh, ensure_ascii=False, separators=(',', ':'))
 
 
-# ------------------------------------------------------------------ 1. 每日收盤行情（主＋備援）
+# ------------------------------------------------------------------ 1. 每日收盤行情（主＋備援＋缺漏日補洞）
+
+MAX_BACKFILL_WEEKDAYS = 15
+
+
+def _maybe_sleep(fetcher, seconds: float = 0.3):
+    """僅在真實連網抓取時適度限流，避免單元測試拖慢。"""
+    if fetcher is fetch_bytes:
+        time.sleep(seconds)
+
+
+def fetch_twse_quotes_on_date(day_str: str, fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
+    """查詢指定日期之證交所 MI_INDEX 收盤價，區分開市（open）與休市（holiday）。"""
+    ymd = day_str.replace('-', '')
+    url = (
+        'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX'
+        f'?date={ymd}&type=ALLBUT0999&response=json'
+    )
+    body = load_json_body(fetcher(url))
+    if not isinstance(body, dict) or 'stat' not in body:
+        raise ValueError(f'TWSE MI_INDEX({day_str}) 回應格式異常')
+    stat = clean(body.get('stat'))
+    if stat != 'OK':
+        if any(k in stat for k in ('沒有符合條件', '無資料', 'No data')):
+            return 'holiday', {}
+        raise ValueError(f'TWSE MI_INDEX({day_str}) 狀態異常：{stat}')
+
+    ret_date = parse_date(body.get('date'))
+    if ret_date and ret_date != day_str:
+        raise ValueError(f'TWSE MI_INDEX({day_str}) 回傳日期不符：{ret_date}')
+    target = next(
+        (t for t in body.get('tables', []) if '每日收盤行情' in (t.get('title') or '')),
+        None,
+    )
+    if not target:
+        raise ValueError(f'TWSE MI_INDEX({day_str}) 缺少每日收盤行情表')
+    fields = [clean(f) for f in target.get('fields', [])]
+    ci = fields.index('證券代號')
+    pi = fields.index('收盤價')
+    closes = {}
+    for row in target.get('data', []):
+        code = clean(row[ci])
+        px = parse_num(row[pi])
+        if code and px is not None and px > 0:
+            closes[code] = px
+    if len(closes) < 800:
+        raise ValueError(f'TWSE MI_INDEX({day_str}) 收盤家數異常（{len(closes)}）')
+    return 'open', closes
+
+
+def fetch_tpex_quotes_on_date(day_str: str, fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
+    """查詢指定日期之櫃買中心 dailyQuotes 收盤價，區分開市（open）與休市（holiday）。"""
+    ymd_slash = day_str.replace('-', '/')
+    url = (
+        'https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes'
+        f'?date={ymd_slash}&response=json'
+    )
+    body = load_json_body(fetcher(url))
+    if not isinstance(body, dict):
+        raise ValueError(f'TPEx dailyQuotes({day_str}) 回應格式異常')
+    stat = clean(body.get('stat'))
+    if stat.lower() != 'ok':
+        if any(k in stat.lower() for k in ('沒有', '無資料', 'no data')):
+            return 'holiday', {}
+        raise ValueError(f'TPEx dailyQuotes({day_str}) 狀態異常：{stat}')
+
+    ret_date = parse_date(body.get('date'))
+    if ret_date and ret_date != day_str:
+        raise ValueError(f'TPEx dailyQuotes({day_str}) 回傳日期不符：{ret_date}')
+
+    tables = body.get('tables') or []
+    if not tables or not (tables[0].get('data') or []):
+        return 'holiday', {}
+
+    t0 = tables[0]
+    t0_date = parse_date(t0.get('date'))
+    if t0_date and t0_date != day_str:
+        raise ValueError(f'TPEx dailyQuotes({day_str}) 表格日期不符：{t0_date}')
+    fields = [clean(f) for f in t0.get('fields', [])]
+    ci = fields.index('代號')
+    pi = fields.index('收盤')
+    closes = {}
+    for row in t0.get('data', []):
+        code = clean(row[ci])
+        px = parse_num(row[pi])
+        if code and px is not None and px > 0:
+            closes[code] = px
+    if len(closes) < 600:
+        raise ValueError(f'TPEx dailyQuotes({day_str}) 收盤家數異常（{len(closes)}）')
+    return 'open', closes
+
+
+def backfill_missing_quotes(
+    prev_trade_date: str,
+    active_trade_date: str,
+    fetcher=fetch_bytes,
+    *,
+    max_weekdays: int = MAX_BACKFILL_WEEKDAYS,
+) -> list[tuple[str, dict[str, float], dict[str, float]]]:
+    """檢查 prev_trade_date 與 active_trade_date 之間是否有漏抓交易日，並補齊歷史收盤價。
+
+    任一中間平日無法確認開／休市或補抓失敗時，立即拋出例外以阻止寫入缺口行情。
+    """
+    start_d = dt.date.fromisoformat(prev_trade_date) + dt.timedelta(days=1)
+    end_d = dt.date.fromisoformat(active_trade_date)
+    weekdays: list[str] = []
+    cur = start_d
+    while cur < end_d:
+        if cur.weekday() < 5:
+            weekdays.append(cur.isoformat())
+        cur += dt.timedelta(days=1)
+
+    if not weekdays:
+        return []
+    if len(weekdays) > max_weekdays:
+        raise RuntimeError(
+            f'與前次交易日（{prev_trade_date}）相隔 {len(weekdays)} 個平日，'
+            f'超過自動補洞上限（{max_weekdays} 天），請改由本機重匯狀態檔'
+        )
+
+    filled: list[tuple[str, dict[str, float], dict[str, float]]] = []
+    for day_str in weekdays:
+        _maybe_sleep(fetcher, 0.35)
+        twse_state, twse_closes = fetch_twse_quotes_on_date(day_str, fetcher=fetcher)
+        _maybe_sleep(fetcher, 0.35)
+        tpex_state, tpex_closes = fetch_tpex_quotes_on_date(day_str, fetcher=fetcher)
+        if twse_state != tpex_state:
+            raise RuntimeError(
+                f'缺漏日 {day_str} 上市（{twse_state}）與上櫃（{tpex_state}）開市狀態不一致'
+            )
+        if twse_state == 'open':
+            filled.append((day_str, twse_closes, tpex_closes))
+    return filled
+
 
 def fetch_twse_quotes(fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
     """抓取證交所當日收盤價（主：STOCK_DAY_ALL，備援：MI_INDEX）。"""
@@ -222,34 +355,13 @@ def fetch_twse_quotes(fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
         day_obj = today - dt.timedelta(days=offset)
         if day_obj.weekday() >= 5:
             continue
-        url = (
-            'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX'
-            f'?date={day_obj.strftime("%Y%m%d")}&type=ALLBUT0999&response=json'
-        )
+        day_str = day_obj.isoformat()
         try:
-            body = load_json_body(fetcher(url))
-            if body.get('stat') != 'OK':
-                continue
-            target = next(
-                (t for t in body.get('tables', []) if '每日收盤行情' in (t.get('title') or '')),
-                None,
-            )
-            if not target:
-                continue
-            fields = [clean(f) for f in target.get('fields', [])]
-            ci = fields.index('證券代號')
-            pi = fields.index('收盤價')
-            closes = {}
-            for row in target.get('data', []):
-                code = clean(row[ci])
-                px = parse_num(row[pi])
-                if code and px is not None and px > 0:
-                    closes[code] = px
-            day_str = parse_date(body.get('date')) or day_obj.isoformat()
-            if len(closes) >= 800:
+            state, closes = fetch_twse_quotes_on_date(day_str, fetcher=fetcher)
+            if state == 'open':
                 return day_str, closes
         except Exception as exc:
-            errors.append(f'MI_INDEX({day_obj}): {exc}')
+            errors.append(f'MI_INDEX({day_str}): {exc}')
     raise RuntimeError('上市收盤行情主／備援皆失敗：' + '；'.join(errors[-2:]))
 
 
@@ -283,30 +395,13 @@ def fetch_tpex_quotes(fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
         day_obj = today - dt.timedelta(days=offset)
         if day_obj.weekday() >= 5:
             continue
-        url = (
-            'https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes'
-            f'?date={day_obj.strftime("%Y/%m/%d")}&response=json'
-        )
+        day_str = day_obj.isoformat()
         try:
-            body = load_json_body(fetcher(url))
-            tables = body.get('tables') or []
-            if not tables or not tables[0].get('data'):
-                continue
-            t0 = tables[0]
-            fields = [clean(f) for f in t0.get('fields', [])]
-            ci = fields.index('代號')
-            pi = fields.index('收盤')
-            closes = {}
-            for row in t0.get('data', []):
-                code = clean(row[ci])
-                px = parse_num(row[pi])
-                if code and px is not None and px > 0:
-                    closes[code] = px
-            day_str = parse_date(t0.get('date')) or day_obj.isoformat()
-            if len(closes) >= 600:
+            state, closes = fetch_tpex_quotes_on_date(day_str, fetcher=fetcher)
+            if state == 'open':
                 return day_str, closes
         except Exception as exc:
-            errors.append(f'dailyQuotes({day_obj}): {exc}')
+            errors.append(f'dailyQuotes({day_str}): {exc}')
     raise RuntimeError('上櫃收盤行情主／備援皆失敗：' + '；'.join(errors[-2:]))
 
 
@@ -567,6 +662,7 @@ def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_b
     s_tpex, e_tpex = start.strftime('%Y/%m/%d'), end.strftime('%Y/%m/%d')
 
     events: dict[str, list[list[str]]] = collections.defaultdict(list)
+    errors: list[str] = []
 
     def _add(sid: str, day: str | None, label: str):
         if sid and day and [day, label] not in events[sid]:
@@ -601,8 +697,8 @@ def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_b
                     if prev_px and prev_px > 0 and ref_px is not None:
                         if Decimal(str(ref_px)) / Decimal(str(prev_px)) <= MAJOR_EX_RIGHT_MAX_RATIO:
                             _add(sid, day, label)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f'TWSE {label}: {exc}')
 
     # TPEx 減資 / 面額變更 / 大額除權
     for path, label, is_exright in (
@@ -634,8 +730,11 @@ def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_b
                     if prev_px and prev_px > 0 and ref_px is not None:
                         if Decimal(str(ref_px)) / Decimal(str(prev_px)) <= MAJOR_EX_RIGHT_MAX_RATIO:
                             _add(sid, day, label)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f'TPEx {label}: {exc}')
+
+    if errors:
+        raise RuntimeError('；'.join(errors[:2]))
 
     return dict(events)
 
@@ -675,25 +774,23 @@ def run_update(
     prev_trade_date = min(d for d in (prev_twse_day, prev_tpex_day) if d)
 
     source_notes = dict(prev_status.get('source_notes') or {})
-    degraded = False
-    degraded_reasons = []
+    frozen_reasons: list[str] = []
+    partial_failures: list[str] = []
     active_trade_date = prev_trade_date
 
-    # 1) 抓取上市與上櫃收盤行情（必須兩邊皆成功且同日才寫入，否則安全保留前一日！）
+    # 1) 抓取上市與上櫃收盤行情（必須兩邊皆成功、同日且無漏抓缺口才寫入，否則原封不動凍結舊日名單！）
     twse_res = tpex_res = None
     try:
         twse_res = fetch_twse_quotes(fetcher=fetcher)
     except Exception as exc:
-        degraded = True
-        degraded_reasons.append('上市收盤行情暫時無法連線')
+        frozen_reasons.append('上市收盤行情暫時無法連線')
         source_notes['quotes_twse'] = f'抓取失敗，沿用 {prev_twse_day}（{exc}）'
 
-    time.sleep(0.3)
+    _maybe_sleep(fetcher, 0.3)
     try:
         tpex_res = fetch_tpex_quotes(fetcher=fetcher)
     except Exception as exc:
-        degraded = True
-        degraded_reasons.append('上櫃收盤行情暫時無法連線')
+        frozen_reasons.append('上櫃收盤行情暫時無法連線')
         source_notes['quotes_tpex'] = f'抓取失敗，沿用 {prev_tpex_day}（{exc}）'
 
     quotes_updated = False
@@ -701,39 +798,58 @@ def run_update(
         twse_day, twse_closes = twse_res
         tpex_day, tpex_closes = tpex_res
         if twse_day != tpex_day:
-            degraded = True
-            degraded_reasons.append(f'上市（{twse_day}）與上櫃（{tpex_day}）行情日尚未同步')
+            frozen_reasons.append(f'上市（{twse_day}）與上櫃（{tpex_day}）行情日尚未同步')
             source_notes['quotes'] = f'日期未同步，暫保留 {prev_trade_date}'
         elif twse_day < prev_trade_date:
-            degraded = True
-            degraded_reasons.append(f'官方回傳舊交易日（{twse_day} < {prev_trade_date}）')
+            frozen_reasons.append(f'官方回傳舊交易日（{twse_day} < {prev_trade_date}）')
             source_notes['quotes'] = f'官方回傳舊日，維持 {prev_trade_date}'
         else:
-            active_trade_date = twse_day
-            quotes_updated = True
-            for market, day, market_closes in (('TWSE', twse_day, twse_closes), ('TPEX', tpex_day, tpex_closes)):
-                cal = prices_doc['calendars'].setdefault(market, [])
-                if day not in cal:
-                    cal.append(day)
-                    cal.sort()
-                if len(cal) > 260:
-                    dropped = set(cal[:-260])
-                    cal[:] = cal[-260:]
-                    # 裁切超過 260 交易日的舊收盤價，保持檔案體積恆定輕量
-                    for sid, comp in companies_doc['companies'].items():
-                        if comp.get('market') == market and sid in prices_doc['closes']:
-                            for old_d in dropped:
-                                prices_doc['closes'][sid].pop(old_d, None)
-                # 寫入當日有效收盤價
-                for sid, px in market_closes.items():
-                    prices_doc['closes'].setdefault(sid, {})[day] = px
-            _write_prices(state_dir / 'prices.json.gz', prices_doc)
-            source_notes['quotes'] = f'已同步至 {active_trade_date}'
+            # 若與前次交易日之間存在中間平日，必須先補齊缺漏交易日（並確認國定假日確實休市）
+            backfilled: list[tuple[str, dict[str, float], dict[str, float]]] = []
+            gap_ok = True
+            if twse_day > prev_trade_date:
+                try:
+                    backfilled = backfill_missing_quotes(prev_trade_date, twse_day, fetcher=fetcher)
+                except Exception as exc:
+                    gap_ok = False
+                    frozen_reasons.append(f'補抓缺漏交易日失敗（{exc}）')
+                    source_notes['quotes'] = f'缺漏日補抓失敗，為避免 120 日振幅失真暫保留 {prev_trade_date}'
 
-    # 2) 更新公司基本資料與當日發行股數（僅在行情日有效時同步更新，否則不動股數保持一致）
+            if gap_ok:
+                active_trade_date = twse_day
+                quotes_updated = True
+                days_to_apply = [*backfilled, (twse_day, twse_closes, tpex_closes)]
+                for day, day_twse, day_tpex in days_to_apply:
+                    for market, market_closes in (('TWSE', day_twse), ('TPEX', day_tpex)):
+                        cal = prices_doc['calendars'].setdefault(market, [])
+                        if day not in cal:
+                            cal.append(day)
+                            cal.sort()
+                        if len(cal) > 260:
+                            cal[:] = cal[-260:]
+                        for sid, px in market_closes.items():
+                            prices_doc['closes'].setdefault(sid, {})[day] = px
+                # 裁切所有超過 260 交易日視窗的舊收盤價，保持檔案體積恆定輕量
+                kept_all = set(prices_doc['calendars'].get('TWSE', [])) | set(prices_doc['calendars'].get('TPEX', []))
+                for series in prices_doc['closes'].values():
+                    for old_d in list(series.keys()):
+                        if old_d not in kept_all:
+                            series.pop(old_d, None)
+                _write_prices(state_dir / 'prices.json.gz', prices_doc)
+                if backfilled:
+                    filled_days = '、'.join(d for d, _, _ in backfilled)
+                    source_notes['quotes'] = f'已補齊缺漏日（{filled_days}）並同步至 {active_trade_date}'
+                else:
+                    source_notes['quotes'] = f'已同步至 {active_trade_date}'
+                source_notes.pop('quotes_twse', None)
+                source_notes.pop('quotes_tpex', None)
+
+    # 僅在收盤行情完整更新成功時，才同步其餘官方資料來源；
+    # 若行情未更新，整份資料快照完整凍結，避免「頁首說沿用舊日，實際名單卻換股」！
     if quotes_updated:
+        # 2) 更新公司基本資料與當日發行股數
         try:
-            time.sleep(0.3)
+            _maybe_sleep(fetcher, 0.3)
             fresh_companies = fetch_companies(fetcher=fetcher)
             daily_shares = fetch_daily_shares(active_trade_date, fetcher=fetcher)
             existing = companies_doc.get('companies', {})
@@ -764,64 +880,67 @@ def run_update(
             _write_json(state_dir / 'companies.json', companies_doc)
             source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}）'
         except Exception as exc:
-            source_notes['companies'] = f'沿用舊主檔（本次抓取失敗：{exc}）'
+            prev_c_date = companies_doc.get('updated_date') or prev_trade_date
+            source_notes['companies'] = f'沿用 {prev_c_date}（本次抓取失敗：{exc}）'
+            partial_failures.append(f'公司基本資料與股數（沿用 {prev_c_date}）')
 
-    # 3) 更新集保 1-5 大戶持股（每週公布，獨立容錯）
-    try:
-        time.sleep(0.3)
-        tdcc_day, tdcc_rows = fetch_tdcc(fetcher=fetcher)
-        by_week = tdcc_doc.setdefault('by_week', {})
-        by_week[tdcc_day] = tdcc_rows
-        weeks = sorted(by_week.keys())[-2:]
-        tdcc_doc = {'weeks': weeks, 'by_week': {wk: by_week[wk] for wk in weeks}}
-        _write_json(state_dir / 'tdcc.json', tdcc_doc)
-        source_notes['tdcc'] = f'已同步至 {weeks[-1]}'
-    except Exception as exc:
-        last_wk = tdcc_doc['weeks'][-1] if tdcc_doc.get('weeks') else '無'
-        source_notes['tdcc'] = f'沿用 {last_wk}（本次未取得：{exc}）'
-
-    # 4) 更新董監持股與質押（每月公布，獨立容錯）
-    try:
-        time.sleep(0.3)
-        shares_lookup = {sid: c.get('shares') for sid, c in companies_doc.get('companies', {}).items()}
-        dir_ym, dir_rows = fetch_directors(shares_lookup, fetcher=fetcher)
-        if dir_ym and dir_rows:
-            by_month = director_doc.setdefault('by_month', {})
-            by_month[dir_ym] = dir_rows
-            months = sorted(by_month.keys())[-2:]
-            director_doc = {'months': months, 'by_month': {m: by_month[m] for m in months}}
-            _write_json(state_dir / 'director.json', director_doc)
-            source_notes['director'] = f'已同步至 {months[-1]}'
-    except Exception as exc:
-        last_m = director_doc['months'][-1] if director_doc.get('months') else '無'
-        source_notes['director'] = f'沿用 {last_m}（本次未取得：{exc}）'
-
-    # 5) 更新內部人申報賣股（每日，獨立容錯）
-    try:
-        time.sleep(0.3)
-        ins_res = fetch_insiders(fetcher=fetcher)
-        for market, (day, sales) in ins_res.items():
-            if not day:
-                continue
-            dates = sorted(set(insiders_doc.setdefault('dates', {}).get(market, [])) | {day})[-30:]
-            insiders_doc['dates'][market] = dates
-            m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
-            if sales:
-                m_sales[day] = sales
-            else:
-                m_sales.pop(day, None)
-            # 清理超過保留視窗的申報日
-            allowed_days = set(dates)
-            insiders_doc['sales'][market] = {d: v for d, v in m_sales.items() if d in allowed_days}
-        _write_json(state_dir / 'insiders.json', insiders_doc)
-        source_notes['insiders'] = f'已同步至 {active_trade_date}'
-    except Exception as exc:
-        source_notes['insiders'] = f'沿用舊紀錄（本次未取得：{exc}）'
-
-    # 6) 更新近 35 天公司行動（減資／面額變更／大額除權）
-    if quotes_updated:
+        # 3) 更新集保 1-5 大戶持股（每週公布）
         try:
-            time.sleep(0.3)
+            _maybe_sleep(fetcher, 0.3)
+            tdcc_day, tdcc_rows = fetch_tdcc(fetcher=fetcher)
+            by_week = tdcc_doc.setdefault('by_week', {})
+            by_week[tdcc_day] = tdcc_rows
+            weeks = sorted(by_week.keys())[-2:]
+            tdcc_doc = {'weeks': weeks, 'by_week': {wk: by_week[wk] for wk in weeks}}
+            _write_json(state_dir / 'tdcc.json', tdcc_doc)
+            source_notes['tdcc'] = f'已同步至 {weeks[-1]}'
+        except Exception as exc:
+            last_wk = tdcc_doc['weeks'][-1] if tdcc_doc.get('weeks') else '無'
+            source_notes['tdcc'] = f'沿用 {last_wk}（本次未取得：{exc}）'
+            partial_failures.append(f'集保 1-5 大戶資料（沿用 {last_wk}）')
+
+        # 4) 更新董監持股與質押（每月公布）
+        try:
+            _maybe_sleep(fetcher, 0.3)
+            shares_lookup = {sid: c.get('shares') for sid, c in companies_doc.get('companies', {}).items()}
+            dir_ym, dir_rows = fetch_directors(shares_lookup, fetcher=fetcher)
+            if dir_ym and dir_rows:
+                by_month = director_doc.setdefault('by_month', {})
+                by_month[dir_ym] = dir_rows
+                months = sorted(by_month.keys())[-2:]
+                director_doc = {'months': months, 'by_month': {m: by_month[m] for m in months}}
+                _write_json(state_dir / 'director.json', director_doc)
+                source_notes['director'] = f'已同步至 {months[-1]}'
+        except Exception as exc:
+            last_m = director_doc['months'][-1] if director_doc.get('months') else '無'
+            source_notes['director'] = f'沿用 {last_m}（本次未取得：{exc}）'
+            partial_failures.append(f'董監持股與質押（沿用 {last_m}）')
+
+        # 5) 更新內部人申報賣股（每日）
+        try:
+            _maybe_sleep(fetcher, 0.3)
+            ins_res = fetch_insiders(fetcher=fetcher)
+            for market, (day, sales) in ins_res.items():
+                if not day:
+                    continue
+                dates = sorted(set(insiders_doc.setdefault('dates', {}).get(market, [])) | {day})[-30:]
+                insiders_doc['dates'][market] = dates
+                m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
+                if sales:
+                    m_sales[day] = sales
+                else:
+                    m_sales.pop(day, None)
+                allowed_days = set(dates)
+                insiders_doc['sales'][market] = {d: v for d, v in m_sales.items() if d in allowed_days}
+            _write_json(state_dir / 'insiders.json', insiders_doc)
+            source_notes['insiders'] = f'已同步至 {active_trade_date}'
+        except Exception as exc:
+            source_notes['insiders'] = f'沿用舊紀錄（本次未取得：{exc}）'
+            partial_failures.append('內部人賣股申報（沿用舊紀錄）')
+
+        # 6) 更新近 35 天公司行動（減資／面額變更／大額除權）
+        try:
+            _maybe_sleep(fetcher, 0.3)
             recent_caps = fetch_recent_cap_actions(active_trade_date, fetcher=fetcher)
             oldest_kept = min(
                 (cal[0] for cal in prices_doc['calendars'].values() if cal),
@@ -843,28 +962,52 @@ def run_update(
             source_notes['cap_actions'] = f'已同步至 {active_trade_date}'
         except Exception as exc:
             source_notes['cap_actions'] = f'沿用舊紀錄（本次未取得：{exc}）'
+            partial_failures.append('減資／除權等公司行動（沿用舊紀錄）')
 
-    # 7) 更新官方估值（顯示參考用）
-    if quotes_updated:
+        # 7) 更新官方估值（顯示參考用）
         try:
-            time.sleep(0.3)
+            _maybe_sleep(fetcher, 0.3)
             val_day, val_rows = fetch_valuation(fetcher=fetcher)
             if val_rows:
                 val_doc = {'date': val_day or active_trade_date, 'by_stock': val_rows}
                 _write_json(state_dir / 'valuation.json', val_doc)
                 source_notes['valuation'] = f'已同步至 {val_doc["date"]}'
+            else:
+                raise ValueError('官方估值回傳空資料')
         except Exception as exc:
-            source_notes['valuation'] = f'沿用 {val_doc.get("date")}（本次未取得：{exc}）'
+            prev_v_date = val_doc.get('date') or prev_trade_date
+            source_notes['valuation'] = f'沿用 {prev_v_date}（本次未取得：{exc}）'
+            partial_failures.append(f'官方估值 PBR／殖利率（沿用 {prev_v_date}）')
 
     source_notes['financials'] = f'維持季報 {fin_doc.get("quarter")}（每季更新）'
 
+    if not quotes_updated:
+        degraded = True
+        level = 'frozen'
+        title = '提醒：今日未取得最新官方行情，目前完整沿用上一交易日名單'
+        message = (
+            f'今日自動抓取未取得最新完整收盤行情（{"；".join(frozen_reasons)}），'
+            f'已自動保留上一交易日 {prev_trade_date} 的完整名單（未變動任何持股）。'
+        )
+    elif partial_failures:
+        degraded = True
+        level = 'partial'
+        title = '提醒：今日收盤行情已更新，但部分官方資料暫時沿用前期'
+        message = (
+            f'收盤行情已更新至 {active_trade_date}，但本次有部分官方來源暫時無法取得、已沿用前期資料：'
+            f'{"、".join(partial_failures)}。'
+        )
+    else:
+        degraded = False
+        level = 'none'
+        title = ''
+        message = ''
+
     status_doc = {
         'degraded': degraded,
-        'message': (
-            f'今日自動抓取未取得最新收盤行情（{"；".join(degraded_reasons)}），'
-            f'已自動保留上一交易日 {prev_trade_date} 的完整名單。'
-            if degraded else ''
-        ),
+        'level': level,
+        'title': title,
+        'message': message,
         'last_attempt_at': attempt_ts,
         'last_success_at': attempt_ts if quotes_updated else prev_status.get('last_success_at'),
         'source_notes': source_notes,
@@ -891,7 +1034,12 @@ def main():
     )
     meta = payload['meta']
     st = meta['update_status']
-    flag = '【降級沿用舊日】' if st['degraded'] else '【正常】'
+    level = st.get('level')
+    flag = (
+        '【凍結沿用舊日】' if level == 'frozen'
+        else '【部分來源沿用前期】' if level == 'partial'
+        else '【正常】'
+    )
     print(f"{flag} 資料日 {meta['data_date']}｜符合 {meta['passed_count']} 家｜集保 {meta['tdcc_date']}｜財報 {meta['fin_quarter']}")
     if st['message']:
         print('提示：', st['message'])

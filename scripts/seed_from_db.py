@@ -181,6 +181,8 @@ def seed(root: Path = ROOT_DIR, site_dir: Path = SITE_DIR) -> dict:
     # 9) status.json（初始正常狀態）
     _write_json(state_dir / 'status.json', {
         'degraded': False,
+        'level': 'none',
+        'title': '',
         'message': '',
         'last_attempt_at': f'{trade_date}T15:30:00+08:00',
         'last_success_at': f'{trade_date}T15:30:00+08:00',

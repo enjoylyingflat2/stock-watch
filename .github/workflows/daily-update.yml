@@ -1,10 +1,12 @@
-name: 每日收盤後自動更新名單
+name: 每日收盤後自動更新並發布名單
 
 on:
+  push:
+    branches: [main]
   schedule:
-    # 台灣時間週一至週五 15:15（UTC 07:15）：收盤後證交所與櫃買行情出齊時自動更新
+    # 台灣時間週一至週五 15:15（UTC 07:15）：收盤後證交所與櫃買行情出齊時自動更新並發布
     - cron: '15 7 * * 1-5'
-    # 台灣時間週一至週五 18:30（UTC 10:30）：第二次檢查（補抓較晚更新的集保或重試行情）
+    # 台灣時間週一至週五 18:30（UTC 10:30）：第二次檢查（補抓較晚更新的集保或重試行情）並發布
     - cron: '30 10 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -15,24 +17,28 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
-  group: daily-stock-watchlist-update
+  group: pages
   cancel-in-progress: false
 
 jobs:
-  update-watchlist:
+  build-and-update:
     runs-on: ubuntu-latest
     steps:
       - name: 檢出專案
         uses: actions/checkout@v4
 
       - name: 設定 Python
+        if: github.event_name != 'push'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: 抓取官方資料並重算輕量名單
+        if: github.event_name != 'push'
         run: |
           if [ "${{ github.event.inputs.recompute_only }}" = "true" ]; then
             python scripts/update.py --recompute-only
@@ -40,7 +46,8 @@ jobs:
             python scripts/update.py
           fi
 
-      - name: 若名單或狀態有更新則自動提交
+      - name: 若名單或狀態有更新則自動提交至 main
+        if: github.event_name != 'push'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -53,3 +60,30 @@ jobs:
             git commit -m "自動更新名單：${DATE}（共 ${COUNT} 家）"
             git push
           fi
+
+      - name: 打包 GitHub Pages 靜態網頁檔案
+        run: |
+          rm -rf _site
+          mkdir -p _site/data
+          cp index.html styles.css app.js _site/
+          cp data/watchlist.json data/watchlist.js _site/data/
+          touch _site/.nojekyll
+
+      - name: 設定 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上傳 Pages 發布包
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build-and-update
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 直接發布更新後的網頁至 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

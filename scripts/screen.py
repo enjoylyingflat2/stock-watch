@@ -14,14 +14,13 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
-# 篩選門檻（與主專案 filter_registry.py 的 chip_consolidating 組合完全一致）
+# 篩選門檻（與主專案說明書「大戶集中＋低檔盤整」預設及 filter_registry.preset_state 完全一致）
 THRESHOLDS = {
     'large_cap_min_yi': Decimal('300'),     # 總市值 ≥ 300 億元
     'large1000_min_pct': Decimal('40'),     # 逾 1,000 張（1,000,001 股以上，集保第 15 級）大戶持股 ≥ 40%
     'range_120d_max_pct': Decimal('35'),    # 近 120 交易日股價區間振幅 ≤ 35%
     'rally_120d_max_pct': Decimal('25'),    # 離近 120 交易日低點漲幅 ≤ 25%
     'pledge_red_pct': Decimal('30'),        # 董監質押 > 30% 亮紅燈
-    'pledge_jump_pp': Decimal('10'),        # 董監質押單月大增 ≥ 10pp 亮紅燈（須相鄰兩月）
     'rally_red_pct': Decimal('50'),         # 近 120 日低點起漲 ≥ 50% 亮紅燈
     'min_valid_days_120d': 60,              # 120 日窗口至少 60 天有效收盤
     'min_valid_days_250d': 120,             # 250 日窗口至少 120 天有效收盤
@@ -58,17 +57,6 @@ def ratio_pct(num, den):
     if num is None or den is None or ex(den) <= 0:
         return None
     return ex(num) / ex(den) * 100
-
-
-def _week_start(day_str: str) -> dt.date:
-    d = dt.date.fromisoformat(day_str)
-    return d - dt.timedelta(days=d.weekday())
-
-
-def _ym_shift(ym: str, n: int) -> str:
-    y, m = int(ym[:4]), int(ym[4:])
-    idx = y * 12 + (m - 1) + n
-    return f'{idx // 12:04d}{idx % 12 + 1:02d}'
 
 
 def _load_json(path: Path, default):
@@ -138,14 +126,6 @@ def _price_metrics(closes: dict, calendar: list[str], fallback_last, events: lis
     }
 
 
-def _close_in_week(prices: dict, report_day: str):
-    wk_start = _week_start(report_day).isoformat()
-    for day in sorted(prices, reverse=True):
-        if wk_start <= day <= report_day and prices[day] is not None and prices[day] > 0:
-            return prices[day]
-    return None
-
-
 def compute_watchlist(state_dir: Path) -> dict:
     """讀取 state_dir 內輕量狀態檔，計算「大戶集中＋低檔盤整（≥300億）」名單。"""
     companies_doc = _load_json(state_dir / 'companies.json', {})
@@ -169,17 +149,9 @@ def compute_watchlist(state_dir: Path) -> dict:
 
     tdcc_weeks = sorted(tdcc_doc.get('weeks', []))
     tdcc_latest_week = tdcc_weeks[-1] if tdcc_weeks else None
-    tdcc_adjacent = (
-        len(tdcc_weeks) >= 2
-        and (_week_start(tdcc_weeks[-1]) - _week_start(tdcc_weeks[-2])).days == 7
-    )
 
     dir_months = sorted(director_doc.get('months', []))
     dir_latest_month = dir_months[-1] if dir_months else None
-    dir_adjacent = (
-        len(dir_months) >= 2
-        and dir_months[-2] == _ym_shift(dir_months[-1], -1)
-    )
 
     # 彙整內部人市場賣股申報筆數（依市場涵蓋日）
     insider_dates = insiders_doc.get('dates', {})
@@ -225,7 +197,6 @@ def compute_watchlist(state_dir: Path) -> dict:
         # 2) 逾千張大戶持股 ≥ 40%
         tdcc_cur = tdcc_doc.get('by_week', {}).get(tdcc_latest_week, {}).get(sid) if tdcc_latest_week else None
         large1000 = tdcc_cur[0] if tdcc_cur and tdcc_cur[0] is not None else None
-        retail20 = tdcc_cur[1] if tdcc_cur and len(tdcc_cur) > 1 else None
         if large1000 is None or ex(large1000) < THRESHOLDS['large1000_min_pct']:
             continue
 
@@ -256,33 +227,16 @@ def compute_watchlist(state_dir: Path) -> dict:
         if not comp.get('is_finance') and ff.get('profit_no_cash') is True:
             red_hits.append('帳面賺錢、營業現金流非正')
 
-        # 紅燈 D：董監質押偏高（> 30%）與單月大增（≥ 10pp，有相鄰兩月時）
+        # 紅燈 D：董監質押偏高（> 30%）
         dir_cur = director_doc.get('by_month', {}).get(dir_latest_month, {}).get(sid) if dir_latest_month else None
         director_pct = dir_cur[0] if dir_cur and len(dir_cur) > 0 else None
         pledge_pct = dir_cur[1] if dir_cur and len(dir_cur) > 1 else None
         if pledge_pct is not None and ex(pledge_pct) > THRESHOLDS['pledge_red_pct']:
             red_hits.append('董監質押偏高')
-        if dir_adjacent and pledge_pct is not None:
-            dir_prev = director_doc.get('by_month', {}).get(dir_months[-2], {}).get(sid)
-            prev_pledge = dir_prev[1] if dir_prev and len(dir_prev) > 1 else None
-            if prev_pledge is not None and (ex(pledge_pct) - ex(prev_pledge)) >= THRESHOLDS['pledge_jump_pp']:
-                red_hits.append('董監質押單月大增')
 
         # 紅燈 E：近 120 日低點起漲偏高（≥ 50%）
         if not pm['cap_action_120d'] and rally120 is not None and rally120 >= THRESHOLDS['rally_red_pct']:
             red_hits.append('近 120 日起漲偏高')
-
-        # 紅燈 F：大戶減、散戶增且股價漲（有相鄰兩週時）
-        if tdcc_adjacent and tdcc_cur:
-            tdcc_prev = tdcc_doc.get('by_week', {}).get(tdcc_weeks[-2], {}).get(sid)
-            if tdcc_prev and None not in (tdcc_prev[0], tdcc_prev[1], large1000, retail20):
-                px_prev = _close_in_week(closes, tdcc_weeks[-2])
-                px_cur = _close_in_week(closes, tdcc_weeks[-1])
-                if px_prev is not None and px_cur is not None:
-                    if (ex(large1000) < ex(tdcc_prev[0])
-                            and ex(retail20) > ex(tdcc_prev[1])
-                            and ex(px_cur) > ex(px_prev)):
-                        red_hits.append('大戶減、散戶增且股價漲')
 
         if red_hits:
             red_excluded_count += 1
@@ -324,10 +278,6 @@ def compute_watchlist(state_dir: Path) -> dict:
         '董監質押比率 > 30%',
         '近 120 交易日起漲 ≥ 50%',
     ]
-    if dir_adjacent:
-        active_red_rules.append('董監質押單月大增 ≥ 10 個百分點')
-    if tdcc_adjacent:
-        active_red_rules.append('大戶減、散戶增且同期股價上漲')
 
     twse_ins = insider_dates.get('TWSE', [])
     tpex_ins = insider_dates.get('TPEX', [])
@@ -351,6 +301,8 @@ def compute_watchlist(state_dir: Path) -> dict:
             'generated_at': status_doc.get('last_attempt_at') or f'{trade_date}T15:30:00+08:00',
             'update_status': {
                 'degraded': bool(status_doc.get('degraded', False)),
+                'level': status_doc.get('level') or ('frozen' if status_doc.get('degraded') else 'none'),
+                'title': status_doc.get('title', ''),
                 'message': status_doc.get('message', ''),
                 'last_attempt_at': status_doc.get('last_attempt_at'),
                 'last_success_at': status_doc.get('last_success_at'),
@@ -362,14 +314,15 @@ def compute_watchlist(state_dir: Path) -> dict:
                 {'name': '大公司', 'threshold': '總市值 ≥ 300 億元', 'plain': '排除容易劇烈波動的小型股，聚焦中大型上市櫃公司（約前 280 大）。'},
                 {'name': '大戶集中', 'threshold': '逾 1,000 張大戶 ≥ 40%', 'plain': '集保第 15 級（持有 1,000,001 股以上）帳戶持股占比至少 40%。'},
                 {'name': '低檔整理', 'threshold': '120 日振幅 ≤ 35% 且離低點 ≤ 25%', 'plain': '近半年（120 交易日）股價在相對窄幅區間整理，且還沒從低點拉太遠。'},
-                {'name': '避開紅燈', 'threshold': '排除已確認踩中紅燈者', 'plain': '排除：' + '、'.join(active_red_rules) + '。'},
+                {'name': '避開紅燈', 'threshold': '排除已確認踩中紅燈者', 'plain': '固定排除與主儀表板「大戶集中＋低檔盤整」預設相同的 5 項紅燈：' + '、'.join(active_red_rules) + '。'},
             ],
             'active_red_rules': active_red_rules,
             'caveats': [
                 '僅供個人研究參考，不是買賣建議，請再自行查閱公司公告與財報。',
+                '本網頁固定採用與主儀表板說明書「大戶集中＋低檔盤整」預設相同的 5 項紅燈規則，不會因累積多期集保或董監而臨時追加額外條件。',
                 '近 120 日股價位置使用未還原收盤價；窗口內有減資、面額變更或大額除權（參考價驟降 ≥ 20%）的公司不計入，且須有至少 60 個有效收盤日涵蓋 120 日起點。',
                 '官方殖利率（%）包含現金股利與股票股利，不等於純現金殖利率；遇高配股或非 10 元面額公司時數字可能偏高，請另核對股利公告。',
-                '本網頁每日收盤後由 GitHub Actions 自動抓取公開官方資料更新；若遇休市或台灣官網暫時限制國外連線，會保留上一交易日名單並在頁首明確提示。',
+                '本網頁每日收盤後由 GitHub Actions 自動抓取公開官方資料並直接發布更新；若缺漏行情補抓失敗或官網暫時限制國外連線，會原封不動保留上一交易日名單並在頁首明確提示。',
             ],
         },
         'stocks': passed_items,

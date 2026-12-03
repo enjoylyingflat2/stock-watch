@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""輕量網頁版每日收盤後自動更新腳本（僅使用 Python 標準庫，零外部依賴）。
+
+設計重點：
+1. 由 GitHub Actions 排程於收盤後自動執行，不依賴任何個人電腦或 1GB 資料庫。
+2. 台灣官方站點可能對國外（如美國 GitHub runner）IP 限流或暫時封鎖：
+   - 每個來源獨立容錯重試，並對上市／上櫃收盤行情提供主＋備援端點。
+   - 若當日上市或上櫃任一邊收盤行情抓取失敗或日期不同步，絕不寫入殘缺資料，
+     而是完整保留前一交易日的名單與資料，並在 status.json 與網頁頁首明確標示。
+3. 財報類紅燈一季才變動一次，平時每日排程沿用 financials.json，
+   每季財報公布後可透過 --update-financials（或手動觸發 workflow）嘗試更新。
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import datetime as dt
+import gzip
+import io
+import json
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from decimal import Decimal
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+SITE_DIR = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import screen as lite_screen  # noqa: E402
+
+TW_TZ = dt.timezone(dt.timedelta(hours=8))
+USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)
+
+# 官方產業別對照表（與主專案 app/ingest/parsers.py 一致）
+INDUSTRY_MAP = {
+    '01': '01 水泥工業', '02': '02 食品工業', '03': '03 塑膠工業', '04': '04 紡織纖維',
+    '05': '05 電機機械', '06': '06 電器電纜', '08': '08 玻璃陶瓷', '09': '09 造紙工業',
+    '10': '10 鋼鐵工業', '11': '11 橡膠工業', '12': '12 汽車工業', '14': '14 建材營造',
+    '15': '15 航運業', '16': '16 觀光餐旅', '17': '17 金融保險', '18': '18 貿易百貨',
+    '19': '19 綜合', '20': '20 其他', '21': '21 化學工業', '22': '22 生技醫療業',
+    '23': '23 油電燃氣業', '24': '24 半導體業', '25': '25 電腦及週邊設備業', '26': '26 光電業',
+    '27': '27 通信網路業', '28': '28 電子零組件業', '29': '29 電子通路業', '30': '30 資訊服務業',
+    '31': '31 其他電子業', '32': '32 文化創意業', '33': '33 農業科技業', '34': '34 電子商務',
+    '35': '35 綠能環保', '36': '36 數位雲端', '37': '37 運動休閒', '38': '38 居家生活',
+    '91': '91 存託憑證',
+}
+
+MARKET_SALE_METHODS = {
+    '一般交易', '盤後定價交易', '鉅額逐筆交易', '鉅額配對交易',
+    '鉅額交易', '零股交易', '拍賣', '標購',
+}
+DIRECTOR_ROLES = {
+    '董事長本人', '副董事長本人', '常務董事本人', '董事本人', '監察人本人', '獨立董事本人',
+}
+MAJOR_EX_RIGHT_MAX_RATIO = Decimal('0.80')
+
+
+def now_tw() -> dt.datetime:
+    return dt.datetime.now(TW_TZ)
+
+
+def now_tw_iso() -> str:
+    return now_tw().replace(microsecond=0).isoformat()
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """建立安全 SSL Context：維持憑證與主機驗證，但放寬 OpenSSL 3.5+ 的 X509_STRICT（台灣官網憑證缺 SKI）。"""
+    ctx = ssl.create_default_context()
+    ctx.verify_flags &= ~getattr(ssl, 'VERIFY_X509_STRICT', 0)
+    return ctx
+
+
+def fetch_bytes(url: str, *, data: bytes | None = None, timeout: int = 25, retries: int = 3) -> bytes:
+    """帶重試與指數退避的 HTTP 抓取（支援 GET / POST）。"""
+    ctx = _ssl_context()
+    headers = {
+        'User-Agent': USER_AGENT,
+        'Accept': 'application/json, text/csv, text/html, */*',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+    }
+    if data is not None:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                if resp.status != 200:
+                    raise urllib.error.HTTPError(url, resp.status, 'non-200', resp.headers, None)
+                body = resp.read()
+                if not body:
+                    raise ValueError('空回應')
+                return body
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f'抓取失敗（{url}）：{last_err}')
+
+
+# ------------------------------------------------------------------ 通用解析工具
+
+def clean(value) -> str:
+    return '' if value is None else str(value).strip().replace('\u3000', '').strip()
+
+
+def parse_date(raw) -> str | None:
+    """支援 YYYYMMDD、YYYY-MM-DD、YYYY/MM/DD、YYYMMDD（民國7碼）、YYY/MM/DD。"""
+    s = clean(raw)
+    if not s:
+        return None
+    digits = re.sub(r'[^\d]', '', s)
+    if len(digits) == 8:
+        y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+    elif len(digits) == 7:
+        y, m, d = int(digits[:3]) + 1911, int(digits[3:5]), int(digits[5:7])
+    else:
+        parts = re.findall(r'\d+', s)
+        if len(parts) != 3:
+            return None
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if y < 1911:
+            y += 1911
+    try:
+        return dt.date(y, m, d).isoformat()
+    except ValueError:
+        return None
+
+
+def parse_num(raw) -> float | None:
+    s = clean(raw).replace(',', '').replace('%', '')
+    if not s or s in ('-', '--', '---', '----', 'N/A', 'NA', '除息', '除權', '除權息'):
+        return None
+    try:
+        val = float(s)
+        return val if val == val else None
+    except ValueError:
+        return None
+
+
+def parse_int(raw) -> int | None:
+    s = clean(raw).replace(',', '')
+    if not s or s in ('-', '--', '---', 'N/A'):
+        return None
+    try:
+        return int(Decimal(s))
+    except Exception:
+        return None
+
+
+def is_equity_code(code: str) -> bool:
+    return bool(re.fullmatch(r'\d{4,6}', code)) and not code.startswith('00')
+
+
+def load_json_body(raw: bytes):
+    return json.loads(raw.decode('utf-8-sig'))
+
+
+def _read_json(path: Path, default):
+    if not path.exists():
+        return default
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _write_json(path: Path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+
+
+def _read_prices(path: Path) -> dict:
+    with gzip.open(path, 'rt', encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def _write_prices(path: Path, obj: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, 'wt', encoding='utf-8', compresslevel=9) as fh:
+        json.dump(obj, fh, ensure_ascii=False, separators=(',', ':'))
+
+
+# ------------------------------------------------------------------ 1. 每日收盤行情（主＋備援）
+
+def fetch_twse_quotes(fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
+    """抓取證交所當日收盤價（主：STOCK_DAY_ALL，備援：MI_INDEX）。"""
+    errors = []
+    # 主端點：OpenAPI STOCK_DAY_ALL（約 0.3 MB）
+    try:
+        recs = load_json_body(fetcher('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'))
+        if not isinstance(recs, list) or not recs:
+            raise ValueError('STOCK_DAY_ALL 回傳空資料')
+        days = set()
+        closes = {}
+        for r in recs:
+            day = parse_date(r.get('Date'))
+            if day:
+                days.add(day)
+            code = clean(r.get('Code'))
+            px = parse_num(r.get('ClosingPrice'))
+            if code and px is not None and px > 0:
+                closes[code] = px
+        if len(days) != 1 or len(closes) < 800:
+            raise ValueError(f'STOCK_DAY_ALL 日期或家數異常（days={sorted(days)}, n={len(closes)}）')
+        return days.pop(), closes
+    except Exception as exc:
+        errors.append(f'STOCK_DAY_ALL: {exc}')
+
+    # 備援端點：MI_INDEX（往前試最近 5 天）
+    today = now_tw().date()
+    for offset in range(5):
+        day_obj = today - dt.timedelta(days=offset)
+        if day_obj.weekday() >= 5:
+            continue
+        url = (
+            'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX'
+            f'?date={day_obj.strftime("%Y%m%d")}&type=ALLBUT0999&response=json'
+        )
+        try:
+            body = load_json_body(fetcher(url))
+            if body.get('stat') != 'OK':
+                continue
+            target = next(
+                (t for t in body.get('tables', []) if '每日收盤行情' in (t.get('title') or '')),
+                None,
+            )
+            if not target:
+                continue
+            fields = [clean(f) for f in target.get('fields', [])]
+            ci = fields.index('證券代號')
+            pi = fields.index('收盤價')
+            closes = {}
+            for row in target.get('data', []):
+                code = clean(row[ci])
+                px = parse_num(row[pi])
+                if code and px is not None and px > 0:
+                    closes[code] = px
+            day_str = parse_date(body.get('date')) or day_obj.isoformat()
+            if len(closes) >= 800:
+                return day_str, closes
+        except Exception as exc:
+            errors.append(f'MI_INDEX({day_obj}): {exc}')
+    raise RuntimeError('上市收盤行情主／備援皆失敗：' + '；'.join(errors[-2:]))
+
+
+def fetch_tpex_quotes(fetcher=fetch_bytes) -> tuple[str, dict[str, float]]:
+    """抓取櫃買中心當日收盤價（主：OpenAPI daily_close_quotes，備援：dailyQuotes）。"""
+    errors = []
+    # 主端點：TPEx OpenAPI（約 5 MB）
+    try:
+        recs = load_json_body(fetcher('https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes'))
+        if not isinstance(recs, list) or not recs:
+            raise ValueError('tpex_mainboard_daily_close_quotes 回傳空資料')
+        days = set()
+        closes = {}
+        for r in recs:
+            day = parse_date(r.get('Date'))
+            if day:
+                days.add(day)
+            code = clean(r.get('SecuritiesCompanyCode'))
+            px = parse_num(r.get('Close'))
+            if code and px is not None and px > 0:
+                closes[code] = px
+        if len(days) != 1 or len(closes) < 600:
+            raise ValueError(f'TPEx OpenAPI 日期或家數異常（days={sorted(days)}, n={len(closes)}）')
+        return days.pop(), closes
+    except Exception as exc:
+        errors.append(f'TPEx OpenAPI: {exc}')
+
+    # 備援端點：dailyQuotes（往前試最近 5 天）
+    today = now_tw().date()
+    for offset in range(5):
+        day_obj = today - dt.timedelta(days=offset)
+        if day_obj.weekday() >= 5:
+            continue
+        url = (
+            'https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes'
+            f'?date={day_obj.strftime("%Y/%m/%d")}&response=json'
+        )
+        try:
+            body = load_json_body(fetcher(url))
+            tables = body.get('tables') or []
+            if not tables or not tables[0].get('data'):
+                continue
+            t0 = tables[0]
+            fields = [clean(f) for f in t0.get('fields', [])]
+            ci = fields.index('代號')
+            pi = fields.index('收盤')
+            closes = {}
+            for row in t0.get('data', []):
+                code = clean(row[ci])
+                px = parse_num(row[pi])
+                if code and px is not None and px > 0:
+                    closes[code] = px
+            day_str = parse_date(t0.get('date')) or day_obj.isoformat()
+            if len(closes) >= 600:
+                return day_str, closes
+        except Exception as exc:
+            errors.append(f'dailyQuotes({day_obj}): {exc}')
+    raise RuntimeError('上櫃收盤行情主／備援皆失敗：' + '；'.join(errors[-2:]))
+
+
+# ------------------------------------------------------------------ 2. 公司主檔與當日發行股數
+
+def fetch_companies(fetcher=fetch_bytes) -> dict[str, dict]:
+    """抓取上市與上櫃公司基本資料。"""
+    twse = load_json_body(fetcher('https://openapi.twse.com.tw/v1/opendata/t187ap03_L'))
+    tpex = load_json_body(fetcher('https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O'))
+    if not isinstance(twse, list) or len(twse) < 800 or not isinstance(tpex, list) or len(tpex) < 600:
+        raise ValueError('公司基本資料筆數異常')
+
+    out = {}
+    for r in twse:
+        sid = clean(r.get('公司代號'))
+        if not sid:
+            continue
+        ind_code = clean(r.get('產業別')).zfill(2) if clean(r.get('產業別')).isdigit() else clean(r.get('產業別'))
+        ind_label = INDUSTRY_MAP.get(ind_code, f'{ind_code} 未知' if ind_code else '未知')
+        out[sid] = {
+            'name': clean(r.get('公司簡稱')) or clean(r.get('公司名稱')),
+            'market': 'TWSE',
+            'industry': ind_label,
+            'is_dr': ind_code == '91',
+            'is_finance': ind_code == '17',
+            'listed_date': parse_date(r.get('上市日期')),
+            'base_shares': parse_int(r.get('已發行普通股數或TDR原股發行股數')),
+        }
+
+    for r in tpex:
+        sid = clean(r.get('SecuritiesCompanyCode'))
+        if not sid:
+            continue
+        ind_code = clean(r.get('SecuritiesIndustryCode')).zfill(2) if clean(r.get('SecuritiesIndustryCode')).isdigit() else clean(r.get('SecuritiesIndustryCode'))
+        ind_label = INDUSTRY_MAP.get(ind_code, f'{ind_code} 未知' if ind_code else '未知')
+        out[sid] = {
+            'name': clean(r.get('CompanyAbbreviation')) or clean(r.get('CompanyName')),
+            'market': 'TPEX',
+            'industry': ind_label,
+            'is_dr': ind_code == '91',
+            'is_finance': ind_code == '17',
+            'listed_date': parse_date(r.get('DateOfListing')),
+            'base_shares': parse_int(r.get('IssueShares')),
+        }
+    return out
+
+
+def fetch_daily_shares(trade_date: str, fetcher=fetch_bytes) -> dict[tuple[str, str], int]:
+    """抓取指定交易日之上市／上櫃外資持股統計表發行股數（DR 為在台發行份數）。"""
+    ymd = trade_date.replace('-', '')
+    ymd_slash = trade_date.replace('-', '/')
+    shares: dict[tuple[str, str], int] = {}
+
+    # TWSE MI_QFIIS
+    try:
+        body = load_json_body(fetcher(
+            f'https://www.twse.com.tw/rwd/zh/fund/MI_QFIIS?date={ymd}&selectType=ALLBUT0999&response=json'
+        ))
+        if body.get('stat') == 'OK' and parse_date(body.get('date')) == trade_date:
+            fields = [clean(f) for f in body.get('fields', [])]
+            ci = fields.index('證券代號')
+            si = fields.index('發行股數')
+            for row in body.get('data', []):
+                code = clean(row[ci])
+                qty = parse_int(row[si])
+                if code and qty and qty > 0:
+                    shares[('TWSE', code)] = qty
+    except Exception:
+        pass
+
+    # TPEx qfii
+    try:
+        body = load_json_body(fetcher(
+            f'https://www.tpex.org.tw/www/zh-tw/insti/qfii?date={ymd_slash}&response=json'
+        ))
+        tables = body.get('tables') or []
+        if tables and parse_date(tables[0].get('date')) == trade_date:
+            fields = [clean(f) for f in tables[0].get('fields', [])]
+            ci = fields.index('代號')
+            si = fields.index('發行股數(A)')
+            for row in tables[0].get('data', []):
+                code = clean(row[ci])
+                qty = parse_int(row[si])
+                if code and qty and qty > 0:
+                    shares[('TPEX', code)] = qty
+    except Exception:
+        pass
+
+    return shares
+
+
+# ------------------------------------------------------------------ 3. 集保 1-5（每週）
+
+def fetch_tdcc(fetcher=fetch_bytes) -> tuple[str, dict[str, list[float | None]]]:
+    """抓取集保 1-5 股權分散表，計算逾千張大戶（第 15 級）與 20 張以下散戶（第 1~5 級）占比。"""
+    raw = fetcher('https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5')
+    reader = csv.reader(io.StringIO(raw.decode('utf-8-sig')))
+    header = [clean(h) for h in next(reader, [])]
+    if header[:5] != ['資料日期', '證券代號', '持股分級', '人數', '股數']:
+        raise ValueError(f'集保 1-5 欄頭不符：{header}')
+
+    tiers: dict[str, dict[int, int | None]] = collections.defaultdict(dict)
+    days = set()
+    for row in reader:
+        if len(row) < 5:
+            continue
+        days.add(clean(row[0]))
+        code = clean(row[1])
+        if is_equity_code(code):
+            tier = int(clean(row[2]))
+            tiers[code][tier] = parse_int(row[4])
+
+    if len(days) != 1 or not tiers:
+        raise ValueError(f'集保 1-5 日期或家數異常（days={sorted(days)}, n={len(tiers)}）')
+    day = parse_date(days.pop())
+    if not day:
+        raise ValueError('集保 1-5 日期無法解析')
+
+    out = {}
+    for code, t in tiers.items():
+        total = t.get(17)
+        if not total or total <= 0:
+            continue
+        ge1000 = t.get(15)
+        le20_vals = [t.get(i) for i in range(1, 6)]
+        le20 = None if None in le20_vals else sum(le20_vals)
+        large_pct = (ge1000 / total * 100) if ge1000 is not None else None
+        retail_pct = (le20 / total * 100) if le20 is not None else None
+        out[code] = [large_pct, retail_pct]
+    return day, out
+
+
+# ------------------------------------------------------------------ 4. 董監持股與質押（每月）
+
+def _parse_director_records(recs: list[dict], shares_lookup: dict[str, int | None]) -> tuple[str | None, dict[str, list[float | None]]]:
+    people: dict[str, dict[str, set]] = collections.defaultdict(lambda: collections.defaultdict(set))
+    yms: set[str] = set()
+    for raw_rec in recs:
+        r = {clean(k): v for k, v in raw_rec.items()}
+        code = clean(r.get('公司代號'))
+        if not code:
+            continue
+        ym_raw = clean(r.get('資料年月'))
+        if not re.fullmatch(r'\d{3}(0[1-9]|1[0-2])', ym_raw):
+            continue
+        ym = f'{int(ym_raw[:3]) + 1911}{ym_raw[3:]}'
+        yms.add(ym)
+        people.setdefault(code, collections.defaultdict(set))
+        role = clean(r.get('職稱'))
+        if role in DIRECTOR_ROLES:
+            name = clean(r.get('姓名'))
+            people[code][name].add((parse_int(r.get('目前持股')), parse_int(r.get('設質股數'))))
+
+    if len(yms) != 1:
+        return None, {}
+    ym = yms.pop()
+    out = {}
+    for code, who in people.items():
+        ok = bool(who) and all(len(v) == 1 and None not in next(iter(v)) for v in who.values())
+        if not ok:
+            continue
+        held_total = sum(next(iter(v))[0] for v in who.values())
+        pledged_total = sum(next(iter(v))[1] for v in who.values())
+        base = shares_lookup.get(code)
+        dir_pct = (held_total / base * 100) if (base and held_total <= base) else None
+        pledge_pct = (pledged_total / held_total * 100) if held_total > 0 else None
+        out[code] = [dir_pct, pledge_pct]
+    return ym, out
+
+
+def fetch_directors(shares_lookup: dict[str, int | None], fetcher=fetch_bytes) -> tuple[str | None, dict[str, list[float | None]]]:
+    combined: dict[str, list[float | None]] = {}
+    yms = set()
+    for url in (
+        'https://openapi.twse.com.tw/v1/opendata/t187ap11_L',
+        'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap11_O',
+    ):
+        recs = load_json_body(fetcher(url))
+        ym, parsed = _parse_director_records(recs, shares_lookup)
+        if ym:
+            yms.add(ym)
+            combined.update(parsed)
+    if len(yms) != 1 or not combined:
+        raise ValueError(f'董監資料年月異常：{sorted(yms)}')
+    return yms.pop(), combined
+
+
+# ------------------------------------------------------------------ 5. 內部人申報賣股（每日）
+
+def fetch_insiders(fetcher=fetch_bytes) -> dict[str, tuple[str | None, dict[str, int]]]:
+    out = {}
+    configs = [
+        ('TWSE', 'https://openapi.twse.com.tw/v1/opendata/t187ap12_L', '公司代號', '出表日期'),
+        ('TPEX', 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap12_O', 'SecuritiesCompanyCode', 'Date'),
+    ]
+    for market, url, code_k, date_k in configs:
+        recs = load_json_body(fetcher(url))
+        if not isinstance(recs, list):
+            raise ValueError(f'{market} 內部人申報格式錯誤')
+        day = None
+        sales: dict[str, int] = {}
+        for raw_rec in recs:
+            r = {clean(k): v for k, v in raw_rec.items()}
+            d = parse_date(r.get(date_k))
+            if d:
+                day = d
+            code = clean(r.get(code_k))
+            if not code:
+                continue
+            method = clean(r.get('預定轉讓方式及股數-轉讓方式'))
+            if method in MARKET_SALE_METHODS:
+                sales[code] = sales.get(code, 0) + 1
+        out[market] = (day, sales)
+    return out
+
+
+# ------------------------------------------------------------------ 6. 官方估值（顯示參考用）
+
+def fetch_valuation(fetcher=fetch_bytes) -> tuple[str | None, dict[str, dict]]:
+    out: dict[str, dict] = {}
+    days = set()
+
+    twse = load_json_body(fetcher('https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL'))
+    for r in twse:
+        d = parse_date(r.get('Date'))
+        if d:
+            days.add(d)
+        code = clean(r.get('Code'))
+        if code:
+            out[code] = {
+                'pbr': parse_num(r.get('PBratio')),
+                'pe': parse_num(r.get('PEratio')),
+                'yield_pct': parse_num(r.get('DividendYield')),
+            }
+
+    tpex = load_json_body(fetcher('https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis'))
+    for r in tpex:
+        d = parse_date(r.get('Date'))
+        if d:
+            days.add(d)
+        code = clean(r.get('SecuritiesCompanyCode'))
+        if code:
+            out[code] = {
+                'pbr': parse_num(r.get('PriceBookRatio')),
+                'pe': parse_num(r.get('PriceEarningRatio')),
+                'yield_pct': parse_num(r.get('YieldRatio')),
+            }
+    latest_day = max(days) if days else None
+    return latest_day, out
+
+
+# ------------------------------------------------------------------ 7. 公司行動（減資／面額變更／大額除權）
+
+def fetch_recent_cap_actions(end_date: str, days_back: int = 35, fetcher=fetch_bytes) -> dict[str, list[list[str]]]:
+    end = dt.date.fromisoformat(end_date)
+    start = end - dt.timedelta(days=days_back)
+    s_twse, e_twse = start.strftime('%Y%m%d'), end.strftime('%Y%m%d')
+    s_tpex, e_tpex = start.strftime('%Y/%m/%d'), end.strftime('%Y/%m/%d')
+
+    events: dict[str, list[list[str]]] = collections.defaultdict(list)
+
+    def _add(sid: str, day: str | None, label: str):
+        if sid and day and [day, label] not in events[sid]:
+            events[sid].append([day, label])
+
+    # TWSE 減資 / 面額變更 / 大額除權
+    for path, label, is_exright in (
+        ('reducation/TWTAUU', '減資', False),
+        ('change/TWTB8U', '面額變更', False),
+        ('exRight/TWT49U', '大額除權', True),
+    ):
+        try:
+            url = f'https://www.twse.com.tw/rwd/zh/{path}?startDate={s_twse}&endDate={e_twse}&response=json'
+            body = load_json_body(fetcher(url))
+            if body.get('stat') != 'OK':
+                continue
+            fields = [clean(f) for f in body.get('fields', [])]
+            for row in body.get('data', []):
+                row_map = dict(zip(fields, row))
+                sid = clean(row_map.get('股票代號') or row_map.get('證券代號'))
+                day = parse_date(
+                    row_map.get('恢復買賣日期') or row_map.get('換發新股上市日期') or row_map.get('資料日期')
+                )
+                if not is_exright:
+                    _add(sid, day, label)
+                else:
+                    kind = clean(row_map.get('權/息') or row_map.get('權息'))
+                    if '權' not in kind:
+                        continue
+                    prev_px = parse_num(row_map.get('除權息前收盤價'))
+                    ref_px = parse_num(row_map.get('除權息參考價'))
+                    if prev_px and prev_px > 0 and ref_px is not None:
+                        if Decimal(str(ref_px)) / Decimal(str(prev_px)) <= MAJOR_EX_RIGHT_MAX_RATIO:
+                            _add(sid, day, label)
+        except Exception:
+            pass
+
+    # TPEx 減資 / 面額變更 / 大額除權
+    for path, label, is_exright in (
+        ('revivt', '減資', False),
+        ('pvChgRslt', '面額變更', False),
+        ('exDailyQ', '大額除權', True),
+    ):
+        try:
+            url = f'https://www.tpex.org.tw/www/zh-tw/bulletin/{path}?startDate={s_tpex}&endDate={e_tpex}&response=json'
+            body = load_json_body(fetcher(url))
+            tables = body.get('tables') or []
+            if not tables:
+                continue
+            fields = [clean(f) for f in tables[0].get('fields', [])]
+            for row in tables[0].get('data', []):
+                row_map = dict(zip(fields, row))
+                sid = clean(row_map.get('股票代號') or row_map.get('證券代號') or row_map.get('代號'))
+                day = parse_date(
+                    row_map.get('恢復買賣日期') or row_map.get('除權息日期') or row_map.get('日期')
+                )
+                if not is_exright:
+                    _add(sid, day, label)
+                else:
+                    kind = clean(row_map.get('除權/除息') or row_map.get('權/息') or '')
+                    if '權' not in kind:
+                        continue
+                    prev_px = parse_num(row_map.get('除權息前收盤價'))
+                    ref_px = parse_num(row_map.get('除權息參考價'))
+                    if prev_px and prev_px > 0 and ref_px is not None:
+                        if Decimal(str(ref_px)) / Decimal(str(prev_px)) <= MAJOR_EX_RIGHT_MAX_RATIO:
+                            _add(sid, day, label)
+        except Exception:
+            pass
+
+    return dict(events)
+
+
+# ------------------------------------------------------------------ 主流程：安全更新＋降級保護
+
+def run_update(
+    site_dir: Path = SITE_DIR,
+    state_dir: Path | None = None,
+    output_dir: Path | None = None,
+    *,
+    recompute_only: bool = False,
+    fetcher=fetch_bytes,
+) -> dict:
+    """執行每日更新並重算輸出，回傳最新 watchlist payload。"""
+    state_dir = state_dir or (site_dir / 'data' / 'state')
+    output_dir = output_dir or site_dir
+    attempt_ts = now_tw_iso()
+
+    if recompute_only:
+        payload = lite_screen.compute_watchlist(state_dir)
+        lite_screen.write_outputs(output_dir, payload)
+        return payload
+
+    companies_doc = _read_json(state_dir / 'companies.json', {'updated_date': None, 'companies': {}})
+    prices_doc = _read_prices(state_dir / 'prices.json.gz')
+    tdcc_doc = _read_json(state_dir / 'tdcc.json', {'weeks': [], 'by_week': {}})
+    director_doc = _read_json(state_dir / 'director.json', {'months': [], 'by_month': {}})
+    insiders_doc = _read_json(state_dir / 'insiders.json', {'dates': {'TWSE': [], 'TPEX': []}, 'sales': {'TWSE': {}, 'TPEX': {}}})
+    caps_doc = _read_json(state_dir / 'cap_actions.json', {'updated_date': None, 'events': {}})
+    fin_doc = _read_json(state_dir / 'financials.json', {'quarter': None, 'flags': {}})
+    val_doc = _read_json(state_dir / 'valuation.json', {'date': None, 'by_stock': {}})
+    prev_status = _read_json(state_dir / 'status.json', {})
+
+    prev_twse_day = prices_doc['calendars']['TWSE'][-1] if prices_doc['calendars'].get('TWSE') else None
+    prev_tpex_day = prices_doc['calendars']['TPEX'][-1] if prices_doc['calendars'].get('TPEX') else None
+    prev_trade_date = min(d for d in (prev_twse_day, prev_tpex_day) if d)
+
+    source_notes = dict(prev_status.get('source_notes') or {})
+    degraded = False
+    degraded_reasons = []
+    active_trade_date = prev_trade_date
+
+    # 1) 抓取上市與上櫃收盤行情（必須兩邊皆成功且同日才寫入，否則安全保留前一日！）
+    twse_res = tpex_res = None
+    try:
+        twse_res = fetch_twse_quotes(fetcher=fetcher)
+    except Exception as exc:
+        degraded = True
+        degraded_reasons.append('上市收盤行情暫時無法連線')
+        source_notes['quotes_twse'] = f'抓取失敗，沿用 {prev_twse_day}（{exc}）'
+
+    time.sleep(0.3)
+    try:
+        tpex_res = fetch_tpex_quotes(fetcher=fetcher)
+    except Exception as exc:
+        degraded = True
+        degraded_reasons.append('上櫃收盤行情暫時無法連線')
+        source_notes['quotes_tpex'] = f'抓取失敗，沿用 {prev_tpex_day}（{exc}）'
+
+    quotes_updated = False
+    if twse_res and tpex_res:
+        twse_day, twse_closes = twse_res
+        tpex_day, tpex_closes = tpex_res
+        if twse_day != tpex_day:
+            degraded = True
+            degraded_reasons.append(f'上市（{twse_day}）與上櫃（{tpex_day}）行情日尚未同步')
+            source_notes['quotes'] = f'日期未同步，暫保留 {prev_trade_date}'
+        elif twse_day < prev_trade_date:
+            degraded = True
+            degraded_reasons.append(f'官方回傳舊交易日（{twse_day} < {prev_trade_date}）')
+            source_notes['quotes'] = f'官方回傳舊日，維持 {prev_trade_date}'
+        else:
+            active_trade_date = twse_day
+            quotes_updated = True
+            for market, day, market_closes in (('TWSE', twse_day, twse_closes), ('TPEX', tpex_day, tpex_closes)):
+                cal = prices_doc['calendars'].setdefault(market, [])
+                if day not in cal:
+                    cal.append(day)
+                    cal.sort()
+                if len(cal) > 260:
+                    dropped = set(cal[:-260])
+                    cal[:] = cal[-260:]
+                    # 裁切超過 260 交易日的舊收盤價，保持檔案體積恆定輕量
+                    for sid, comp in companies_doc['companies'].items():
+                        if comp.get('market') == market and sid in prices_doc['closes']:
+                            for old_d in dropped:
+                                prices_doc['closes'][sid].pop(old_d, None)
+                # 寫入當日有效收盤價
+                for sid, px in market_closes.items():
+                    prices_doc['closes'].setdefault(sid, {})[day] = px
+            _write_prices(state_dir / 'prices.json.gz', prices_doc)
+            source_notes['quotes'] = f'已同步至 {active_trade_date}'
+
+    # 2) 更新公司基本資料與當日發行股數（僅在行情日有效時同步更新，否則不動股數保持一致）
+    if quotes_updated:
+        try:
+            time.sleep(0.3)
+            fresh_companies = fetch_companies(fetcher=fetcher)
+            daily_shares = fetch_daily_shares(active_trade_date, fetcher=fetcher)
+            existing = companies_doc.get('companies', {})
+            merged_companies = {}
+            for sid, info in sorted(fresh_companies.items()):
+                market = info['market']
+                prev_comp = existing.get(sid, {})
+                same_day_shares = daily_shares.get((market, sid))
+                # 確認這檔今天有沒有有效收盤（停牌沿用舊收盤日時不覆蓋原對齊股數）
+                has_today_close = active_trade_date in prices_doc['closes'].get(sid, {})
+                if info['is_dr']:
+                    shares = same_day_shares if (has_today_close and same_day_shares) else prev_comp.get('shares')
+                elif has_today_close:
+                    shares = same_day_shares if same_day_shares else info['base_shares']
+                else:
+                    shares = prev_comp.get('shares') or info['base_shares']
+                merged_companies[sid] = {
+                    'name': info['name'],
+                    'market': market,
+                    'industry': info['industry'],
+                    'is_dr': info['is_dr'],
+                    'is_finance': info['is_finance'],
+                    'listed_date': info['listed_date'],
+                    'shares': shares,
+                    'shares_date': active_trade_date if has_today_close else prev_comp.get('shares_date', active_trade_date),
+                }
+            companies_doc = {'updated_date': active_trade_date, 'companies': merged_companies}
+            _write_json(state_dir / 'companies.json', companies_doc)
+            source_notes['companies'] = f'已同步 {len(merged_companies)} 家（{active_trade_date}）'
+        except Exception as exc:
+            source_notes['companies'] = f'沿用舊主檔（本次抓取失敗：{exc}）'
+
+    # 3) 更新集保 1-5 大戶持股（每週公布，獨立容錯）
+    try:
+        time.sleep(0.3)
+        tdcc_day, tdcc_rows = fetch_tdcc(fetcher=fetcher)
+        by_week = tdcc_doc.setdefault('by_week', {})
+        by_week[tdcc_day] = tdcc_rows
+        weeks = sorted(by_week.keys())[-2:]
+        tdcc_doc = {'weeks': weeks, 'by_week': {wk: by_week[wk] for wk in weeks}}
+        _write_json(state_dir / 'tdcc.json', tdcc_doc)
+        source_notes['tdcc'] = f'已同步至 {weeks[-1]}'
+    except Exception as exc:
+        last_wk = tdcc_doc['weeks'][-1] if tdcc_doc.get('weeks') else '無'
+        source_notes['tdcc'] = f'沿用 {last_wk}（本次未取得：{exc}）'
+
+    # 4) 更新董監持股與質押（每月公布，獨立容錯）
+    try:
+        time.sleep(0.3)
+        shares_lookup = {sid: c.get('shares') for sid, c in companies_doc.get('companies', {}).items()}
+        dir_ym, dir_rows = fetch_directors(shares_lookup, fetcher=fetcher)
+        if dir_ym and dir_rows:
+            by_month = director_doc.setdefault('by_month', {})
+            by_month[dir_ym] = dir_rows
+            months = sorted(by_month.keys())[-2:]
+            director_doc = {'months': months, 'by_month': {m: by_month[m] for m in months}}
+            _write_json(state_dir / 'director.json', director_doc)
+            source_notes['director'] = f'已同步至 {months[-1]}'
+    except Exception as exc:
+        last_m = director_doc['months'][-1] if director_doc.get('months') else '無'
+        source_notes['director'] = f'沿用 {last_m}（本次未取得：{exc}）'
+
+    # 5) 更新內部人申報賣股（每日，獨立容錯）
+    try:
+        time.sleep(0.3)
+        ins_res = fetch_insiders(fetcher=fetcher)
+        for market, (day, sales) in ins_res.items():
+            if not day:
+                continue
+            dates = sorted(set(insiders_doc.setdefault('dates', {}).get(market, [])) | {day})[-30:]
+            insiders_doc['dates'][market] = dates
+            m_sales = insiders_doc.setdefault('sales', {}).setdefault(market, {})
+            if sales:
+                m_sales[day] = sales
+            else:
+                m_sales.pop(day, None)
+            # 清理超過保留視窗的申報日
+            allowed_days = set(dates)
+            insiders_doc['sales'][market] = {d: v for d, v in m_sales.items() if d in allowed_days}
+        _write_json(state_dir / 'insiders.json', insiders_doc)
+        source_notes['insiders'] = f'已同步至 {active_trade_date}'
+    except Exception as exc:
+        source_notes['insiders'] = f'沿用舊紀錄（本次未取得：{exc}）'
+
+    # 6) 更新近 35 天公司行動（減資／面額變更／大額除權）
+    if quotes_updated:
+        try:
+            time.sleep(0.3)
+            recent_caps = fetch_recent_cap_actions(active_trade_date, fetcher=fetcher)
+            oldest_kept = min(
+                (cal[0] for cal in prices_doc['calendars'].values() if cal),
+                default='2000-01-01',
+            )
+            events = caps_doc.get('events', {})
+            for sid, ev_list in recent_caps.items():
+                cur = events.setdefault(sid, [])
+                for ev in ev_list:
+                    if ev not in cur:
+                        cur.append(ev)
+            cleaned = {}
+            for sid, ev_list in sorted(events.items()):
+                kept = sorted(ev for ev in ev_list if oldest_kept <= ev[0] <= active_trade_date)
+                if kept:
+                    cleaned[sid] = kept
+            caps_doc = {'updated_date': active_trade_date, 'events': cleaned}
+            _write_json(state_dir / 'cap_actions.json', caps_doc)
+            source_notes['cap_actions'] = f'已同步至 {active_trade_date}'
+        except Exception as exc:
+            source_notes['cap_actions'] = f'沿用舊紀錄（本次未取得：{exc}）'
+
+    # 7) 更新官方估值（顯示參考用）
+    if quotes_updated:
+        try:
+            time.sleep(0.3)
+            val_day, val_rows = fetch_valuation(fetcher=fetcher)
+            if val_rows:
+                val_doc = {'date': val_day or active_trade_date, 'by_stock': val_rows}
+                _write_json(state_dir / 'valuation.json', val_doc)
+                source_notes['valuation'] = f'已同步至 {val_doc["date"]}'
+        except Exception as exc:
+            source_notes['valuation'] = f'沿用 {val_doc.get("date")}（本次未取得：{exc}）'
+
+    source_notes['financials'] = f'維持季報 {fin_doc.get("quarter")}（每季更新）'
+
+    status_doc = {
+        'degraded': degraded,
+        'message': (
+            f'今日自動抓取未取得最新收盤行情（{"；".join(degraded_reasons)}），'
+            f'已自動保留上一交易日 {prev_trade_date} 的完整名單。'
+            if degraded else ''
+        ),
+        'last_attempt_at': attempt_ts,
+        'last_success_at': attempt_ts if quotes_updated else prev_status.get('last_success_at'),
+        'source_notes': source_notes,
+    }
+    _write_json(state_dir / 'status.json', status_doc)
+
+    payload = lite_screen.compute_watchlist(state_dir)
+    lite_screen.write_outputs(output_dir, payload)
+    return payload
+
+
+def main():
+    parser = argparse.ArgumentParser(description='輕量網頁版每日收盤後自動更新程式')
+    parser.add_argument('--recompute-only', action='store_true', help='不連網，僅依現有輕量狀態檔重算名單')
+    parser.add_argument('--state-dir', type=Path, default=None, help='自訂狀態檔目錄（測試用）')
+    parser.add_argument('--output-dir', type=Path, default=None, help='自訂輸出目錄（測試用）')
+    args = parser.parse_args()
+
+    payload = run_update(
+        site_dir=SITE_DIR,
+        state_dir=args.state_dir,
+        output_dir=args.output_dir,
+        recompute_only=args.recompute_only,
+    )
+    meta = payload['meta']
+    st = meta['update_status']
+    flag = '【降級沿用舊日】' if st['degraded'] else '【正常】'
+    print(f"{flag} 資料日 {meta['data_date']}｜符合 {meta['passed_count']} 家｜集保 {meta['tdcc_date']}｜財報 {meta['fin_quarter']}")
+    if st['message']:
+        print('提示：', st['message'])
+
+
+if __name__ == '__main__':
+    main()

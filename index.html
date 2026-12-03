@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>大戶集中＋低檔盤整名單（台股大公司）</title>
+  <meta name="description" content="每日收盤後自動更新的台股大公司篩選名單：總市值 ≥ 300 億元、逾千張大戶集中、近 120 日低檔盤整並避開已確認紅燈。">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div class="hero-top">
+        <div>
+          <p class="eyebrow">每日收盤自動更新 · 台股觀察名單</p>
+          <h1 id="page-title">大戶集中＋低檔盤整名單</h1>
+          <p class="subtitle">只挑總市值 ≥ 300 億元的中大型公司、逾千張大戶集中、近半年低檔整理且避開紅燈的公司。</p>
+        </div>
+        <div class="font-controls" role="group" aria-label="字體大小">
+          <button type="button" data-font="normal" aria-pressed="true">標準</button>
+          <button type="button" data-font="large" aria-pressed="false">大字</button>
+          <button type="button" data-font="xlarge" aria-pressed="false">特大</button>
+        </div>
+      </div>
+
+      <div class="meta-strip" id="meta-strip" aria-live="polite">
+        <span class="pill pill-strong" id="meta-count">讀取中…</span>
+        <span class="pill" id="meta-date">收盤行情：—</span>
+        <span class="pill" id="meta-tdcc">集保大戶：—</span>
+        <span class="pill" id="meta-director">董監質押：—</span>
+        <span class="pill" id="meta-fin">財報紅燈：—</span>
+      </div>
+
+      <div class="alert-banner" id="degraded-banner" hidden role="status">
+        <strong>提醒：今日未取得最新官方行情，目前顯示上一交易日名單</strong>
+        <p id="degraded-message"></p>
+      </div>
+    </header>
+
+    <section class="rules-box" aria-label="篩選條件說明">
+      <div class="rules-grid" id="rules-grid"></div>
+      <details class="rules-more">
+        <summary>查看白話說明、資料來源、紅燈項目與限制</summary>
+        <div class="rules-more-body" id="rules-more-body"></div>
+      </details>
+    </section>
+
+    <section class="toolbar" aria-label="搜尋與排序工具">
+      <label class="search-wrap">
+        <span class="sr-only">搜尋代號、公司或產業</span>
+        <input type="search" id="search-input" placeholder="搜尋代號、公司或產業（例：2330、統一、金融）" autocomplete="off">
+      </label>
+      <label class="sort-wrap">
+        <span>排序</span>
+        <select id="sort-select" aria-label="排序方式">
+          <option value="stock_id:asc">代號（由小到大）</option>
+          <option value="mcap_yi:desc">總市值（由大到小）</option>
+          <option value="large1000_pct:desc">逾千張大戶（由高到低）</option>
+          <option value="rally_120d_pct:asc">離低點漲幅（由低到高）</option>
+          <option value="range_120d_pct:asc">120 日振幅（由低到高）</option>
+          <option value="yield_pct:desc">官方殖利率（由高到低）</option>
+          <option value="pbr:asc">PBR（由低到高）</option>
+        </select>
+      </label>
+      <button type="button" class="btn-print" id="print-btn">列印名單</button>
+    </section>
+
+    <p class="list-status" id="list-status" aria-live="polite"></p>
+
+    <main id="list-root">
+      <div class="table-wrap" id="desktop-table-wrap">
+        <table class="stock-table" aria-label="符合條件公司名單">
+          <thead>
+            <tr>
+              <th scope="col"><button type="button" data-sort-col="stock_id">代號／公司</button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="price">收盤價<small>(元)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="mcap_yi">總市值<small>(億)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="large1000_pct">逾千張大戶<small>(%)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="range_120d_pct">120日振幅<small>(%)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="rally_120d_pct">離低點漲幅<small>(%)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="pbr">PBR<small>(倍)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="yield_pct">官方殖利率<small>(%)</small></button></th>
+              <th scope="col" class="num"><button type="button" data-sort-col="pledge_pct">董監質押<small>(%)</small></button></th>
+            </tr>
+          </thead>
+          <tbody id="table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="card-list" id="card-list" aria-label="符合條件公司卡片名單"></div>
+      <p class="empty-msg" id="empty-msg" hidden>找不到符合搜尋條件的公司，請清空搜尋框再看完整名單。</p>
+    </main>
+
+    <footer class="footer">
+      <p><strong>僅供個人研究參考，不是買賣建議。</strong></p>
+      <p>資料來源：臺灣證券交易所、證券櫃檯買賣中心、臺灣集中保管結算所（1-5 股權分散表）、公開資訊觀測站。</p>
+      <p id="footer-sync">最後更新檢查：—</p>
+    </footer>
+  </div>
+
+  <script src="data/watchlist.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+name: 每日收盤後自動更新名單
+
+on:
+  schedule:
+    # 台灣時間週一至週五 15:15（UTC 07:15）：收盤後證交所與櫃買行情出齊時自動更新
+    - cron: '15 7 * * 1-5'
+    # 台灣時間週一至週五 18:30（UTC 10:30）：第二次檢查（補抓較晚更新的集保或重試行情）
+    - cron: '30 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      recompute_only:
+        description: '僅離線重算（不連官方網站）'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-stock-watchlist-update
+  cancel-in-progress: false
+
+jobs:
+  update-watchlist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出專案
+        uses: actions/checkout@v4
+
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 抓取官方資料並重算輕量名單
+        run: |
+          if [ "${{ github.event.inputs.recompute_only }}" = "true" ]; then
+            python scripts/update.py --recompute-only
+          else
+            python scripts/update.py
+          fi
+
+      - name: 若名單或狀態有更新則自動提交
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "資料無異動，跳過提交。"
+          else
+            DATE=$(python -c "import json; print(json.load(open('data/watchlist.json', encoding='utf-8'))['meta']['data_date'])")
+            COUNT=$(python -c "import json; print(json.load(open('data/watchlist.json', encoding='utf-8'))['meta']['passed_count'])")
+            git commit -m "自動更新名單：${DATE}（共 ${COUNT} 家）"
+            git push
+          fi
